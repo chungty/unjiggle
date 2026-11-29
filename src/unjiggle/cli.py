@@ -1424,6 +1424,9 @@ def json_inventory():
             for app in inventory.apps
         ],
         "unmatched_home_screen_ids": list(inventory.unmatched_home_screen_ids),
+        # A displayIdentifier-only pinned icon takes a Home Screen slot, but is
+        # fixed by the engine and cannot be matched to an installed app.
+        "pinned_home_screen_ids": sorted(layout.pinned_ids() & set(inventory.unmatched_home_screen_ids)),
         "placeholder_home_screen_ids": list(inventory.placeholder_home_screen_ids),
     }
     payload.update(_snapshot_metadata(layout))
