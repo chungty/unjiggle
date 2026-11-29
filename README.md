@@ -117,10 +117,12 @@ repeated in `proposed_raw_sha256` for exact-state comparison.
 `source_raw_sha256`, and one to fifty ordered `operations`. Each operation is
 either `{"action":"move_to_page","bundle_ids":["..."],"target_page":0}`,
 `{"action":"move_to_folder","bundle_ids":["..."],"folder_name":"Existing Folder"}`,
+`{"action":"move_to_app_library","bundle_ids":["..."]}`,
 or `{"action":"insert_from_library","bundle_id":"...","target_page":0}`
 (replace `target_page` with `"target_folder":"Existing Folder"` to insert
 into a folder). Destinations must already exist when their step runs. The command
-checks each move and Library addition against the preceding projected raw state,
+checks each move, keep-installed Home Screen removal, and Library addition
+against the preceding projected raw state,
 then returns `steps` with the layout, snapshot ID, and raw SHA-256 after every
 operation. The result includes the final layout and fingerprints and always has
 `writable: false`. The command only reads the phone and installed inventory; its
