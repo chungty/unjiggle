@@ -103,6 +103,16 @@ def test_quickstart_keeps_demo_before_phone_and_json_reference():
     assert "docs/AI-ASSISTANTS.md" in readme
 
 
+def test_readme_links_quiz_and_mac_app_before_cli_install():
+    readme = (REPO_ROOT / "README.md").read_text()
+    quiz = "https://unjiggle.com/quiz?source=github-readme"
+
+    assert quiz in readme
+    assert "does not scan your phone" in readme
+    assert readme.index(quiz) < readme.index("pip install unjiggle")
+    assert readme.index("https://unjiggle.com/?source=github-readme") < readme.index("pip install unjiggle")
+
+
 def test_assistant_guide_distinguishes_scan_and_write_consent():
     guide = (REPO_ROOT / "docs" / "AI-ASSISTANTS.md").read_text()
 

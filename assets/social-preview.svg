@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="title desc">
   <title id="title">Unjiggle — see your home screen clearly</title>
-  <desc id="desc">Unjiggle CLI illustration with a sample home screen score and swipe estimate</desc>
+  <desc id="desc">Unjiggle social preview linking the free quiz, the Mac app, and the CLI demo with a sample home screen score</desc>
   <defs>
     <linearGradient id="background" x2="1" y2="1">
       <stop stop-color="#101B30"/>
@@ -19,10 +19,12 @@
   <text x="140" y="107" font-family="Arial, sans-serif" font-size="27" font-weight="700" fill="#F1F8F6">unjiggle</text>
   <text x="76" y="245" font-family="Arial, sans-serif" font-size="60" font-weight="700" fill="#F7FCFA">See your home</text>
   <text x="76" y="317" font-family="Arial, sans-serif" font-size="60" font-weight="700" fill="#F7FCFA">screen clearly</text>
-  <text x="78" y="382" font-family="Arial, sans-serif" font-size="25" fill="#B6CFD1">Scan, score, and decide what moves</text>
-  <rect x="76" y="445" width="325" height="62" rx="13" fill="#55DBC3"/>
-  <text x="100" y="485" font-family="monospace" font-size="25" font-weight="700" fill="#12323D">$ unjiggle demo</text>
-  <text x="78" y="563" font-family="Arial, sans-serif" font-size="18" fill="#91ADB5">Open-source macOS CLI  ·  No phone needed for demo</text>
+  <text x="78" y="382" font-family="Arial, sans-serif" font-size="25" fill="#B6CFD1">Free quiz, Mac app, and open-source CLI</text>
+  <rect x="76" y="430" width="246" height="58" rx="13" fill="#55DBC3"/>
+  <text x="98" y="468" font-family="Arial, sans-serif" font-size="23" font-weight="700" fill="#12323D">unjiggle.com/quiz</text>
+  <rect x="340" y="430" width="250" height="58" rx="13" fill="none" stroke="#55DBC3" stroke-width="2"/>
+  <text x="362" y="467" font-family="monospace" font-size="22" font-weight="700" fill="#86E9D4">$ unjiggle demo</text>
+  <text x="78" y="545" font-family="Arial, sans-serif" font-size="18" fill="#91ADB5">Mac app at unjiggle.com  ·  Quiz uses your answers, not a scan</text>
   <rect x="735" y="81" width="473" height="489" rx="26" fill="#0B1C2A" stroke="#47717A" stroke-width="2"/>
   <rect x="735" y="81" width="473" height="62" rx="26" fill="#203C4A"/>
   <rect x="735" y="117" width="473" height="26" fill="#203C4A"/>
