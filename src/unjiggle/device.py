@@ -6,11 +6,14 @@ iOS 26 format: get_icon_state() returns a flat list of lists.
   - Each item is a dict with bundleIdentifier, displayName, iconType, etc.
   - Folders have iconLists with nested app dicts
   - Widgets have elementType: "widget" or iconType: "custom"
+
+iOS 27 reads the same way, but a write needs another form (see icon_state_for_ios27).
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 from dataclasses import dataclass
 from datetime import datetime
@@ -417,9 +420,98 @@ def read_installed_apps(lockdown, layout: HomeScreenLayout) -> InstalledAppInven
     return reconcile_installed_apps(records, layout, placeholders)
 
 
+# The first iOS version whose SpringBoard needs the form of icon_state_for_ios27().
+# Older versions get the state in the form in which the phone gave it.
+DICT_ICON_STATE_SINCE_IOS = 27
+
+
+def _ios_major(lockdown) -> int:
+    """The iOS major version of the connected phone. The two forms of a write are not
+    interchangeable, so an unknown version stops the write."""
+    version = lockdown.all_values.get("ProductVersion")
+    major = str(version or "").strip().split(".")[0]
+    if not major.isdecimal():
+        raise RuntimeError("The iOS version of the phone is unknown. No changes were sent to the phone")
+    return int(major)
+
+
+def icon_state_for_ios27(state, installed_ids) -> dict:
+    """The dict form of an icon state that SpringBoard needs for a write on iOS 27.
+
+    Reported and verified on iOS 27.0 by Lxxyx (chungty/unjiggle#4):
+
+    - A list has no place for the App Library, so SpringBoard puts each app that the
+      list leaves out back on the home screen. The dict names those apps in "ignored".
+    - getIconState does not return "ignored", so it is made here: the ``installed_ids``
+      that the state does not show in the dock, on a page or in a folder. System apps
+      count too. A widget does not show its app.
+    - SpringBoard drops a folder with iconType "folder". It needs listType "folder".
+
+    The result is only for the write. The phone reads back as a list, so callers compare
+    the read-back with ``state``. An app installed after a backup was made is not in that
+    backup, so a restore leaves the app in the App Library.
+    """
+    if isinstance(state, dict):
+        payload = copy.deepcopy(state)
+    elif isinstance(state, list):
+        payload = {"buttonBar": copy.deepcopy(state[0]) if state else [], "iconLists": copy.deepcopy(state[1:])}
+    else:
+        raise TypeError(f"Unexpected icon state format: {type(state)}")
+    payload.setdefault("buttonBar", [])
+    payload.setdefault("iconLists", [])
+
+    for page in [payload["buttonBar"], *payload["iconLists"]]:
+        for item in page:
+            if is_folder_entry(item):
+                item["listType"] = "folder"
+                if item.get("iconType") == "folder":
+                    del item["iconType"]
+
+    shown = set(parse_layout_state(payload).all_bundle_ids)
+    hidden = [*payload.get("ignored", []), *sorted(installed_ids)]
+    payload["ignored"] = [app_id for app_id in dict.fromkeys(hidden) if app_id not in shown]
+    return payload
+
+
+def _installed_app_ids(lockdown) -> set[str]:
+    """The IDs of the User and System apps on the phone, with placeholders: the icons of
+    offloaded apps, which SpringBoard can also put back on the home screen."""
+    from pymobiledevice3.services.installation_proxy import InstallationProxyService
+
+    async def _read():
+        async with InstallationProxyService(lockdown) as service:
+            return [
+                await service.get_apps(application_type="Any"),
+                await service.get_apps(application_type="Any", show_placeholders=True),
+            ]
+
+    ids = set()
+    for records in _run(_read()):
+        if not isinstance(records, Mapping) or not records:
+            raise ValueError("Installed-app response is missing or empty")
+        for bundle_id, data in records.items():
+            if data.get("ApplicationType") in (None, "User", "System"):
+                ids.add(bundle_id)
+    return ids
+
+
 def write_layout(lockdown, state) -> None:
-    """Write a layout state back to the device."""
+    """Write a layout state back to the device.
+
+    On iOS 27 and later, the phone gets the form of icon_state_for_ios27(). When the
+    installed apps cannot be read, nothing is written: without the full list,
+    SpringBoard would put App Library apps on the home screen.
+    """
     from pymobiledevice3.services.springboard import SpringBoardServicesService
+
+    if _ios_major(lockdown) >= DICT_ICON_STATE_SINCE_IOS:
+        try:
+            installed_ids = _installed_app_ids(lockdown)
+        except Exception as error:
+            raise RuntimeError(
+                f"The installed apps could not be read: {error}. No changes were sent to the phone"
+            ) from error
+        state = icon_state_for_ios27(state, installed_ids)
 
     async def _write():
         async with SpringBoardServicesService(lockdown) as sbs:
