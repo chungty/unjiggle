@@ -92,10 +92,17 @@ class IOS27Phone:
         self.installed = copy.deepcopy(INSTALLED)
         self.placeholders = copy.deepcopy(PLACEHOLDERS)
         self.lookup_fails = False
+        self.lookup_omits: set[str] = set()
+        self.during_lookup = lambda: None  # What the owner does while the apps are read.
         self.written: list = []
 
     async def start_lockdown_service(self, name, *, include_escrow_bag=False):
         return {SPRINGBOARD: _SpringBoard, INSTALLATION_PROXY: _InstallationProxy}[name](self)
+
+    def install(self, bundle_id: str) -> None:
+        """The owner installs an app, and its icon lands on the last page."""
+        self.installed[bundle_id] = {"CFBundleIdentifier": bundle_id, "ApplicationType": "User"}
+        self.state[-1].append(app(bundle_id))
 
     def home_screen_ids(self) -> set[str]:
         return set(parse_layout_state(copy.deepcopy(self.state)).all_bundle_ids)
@@ -157,11 +164,13 @@ class _InstallationProxy:
         self.options = request["ClientOptions"]
 
     async def recv_plist(self):
+        self.phone.during_lookup()
         if self.phone.lookup_fails:
             return {}
         records = dict(self.phone.installed)
         if self.options.get("ShowPlaceholders"):
             records.update(self.phone.placeholders)
+        records = {b: r for b, r in records.items() if b not in self.phone.lookup_omits}
         wanted = self.options.get("BundleIDs")
         return {"LookupResult": {b: r for b, r in records.items() if wanted is None or b in wanted}}
 

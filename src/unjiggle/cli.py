@@ -340,7 +340,7 @@ def restore(backup_file: str | None):
 @click.option("--write-roundtrip", is_flag=True, help="Also offer a write test that can change the layout. Requires confirmation.")
 def safety_test(write_roundtrip: bool):
     """Check reads and backup without writing to the phone by default."""
-    from unjiggle.device import connect, read_layout
+    from unjiggle.device import WriteNotStarted, connect, read_layout
     from unjiggle.safety import test_restore_roundtrip, verified_backup
 
     console.print("\n[bold]Unjiggle[/bold] — Safety Test\n")
@@ -379,6 +379,9 @@ def safety_test(write_roundtrip: bool):
     console.print("  [bold]2. Round-trip test (write current layout back, read again)...[/bold]")
     try:
         success = test_restore_roundtrip(lockdown, backup_path)
+    except WriteNotStarted as error:
+        console.print(f"  Write test not started: {error}.", style="red", markup=False, soft_wrap=True)
+        sys.exit(1)
     except Exception as error:
         console.print(f"  [red]Write test could not be verified: {error}[/red]")
         console.print("  The phone may have changed. Do not retry or restore automatically.")
@@ -622,15 +625,21 @@ def suggest(api_key: str | None, model: str, apply_all: bool):
         console.print("  [yellow]Nothing left to apply.[/yellow]\n")
         return
     if click.confirm("  Apply these changes to your iPhone?", default=True):
+        from unjiggle.device import WriteNotStarted, installed_apps_for_write, state_for_write
         from unjiggle.safety import pre_write_safety_check
 
+        try:
+            installed = installed_apps_for_write(lockdown, layout)
+        except WriteNotStarted as error:
+            console.print(f"  Not written: {error}.\n", markup=False, soft_wrap=True)
+            return
         safe, backup_path = pre_write_safety_check(lockdown, layout)
         if not safe:
             console.print("  [red]Backup check failed. No changes made.[/red]\n")
             return
 
         # Write the checked raw state to the device
-        write_layout(lockdown, modified_raw)
+        write_layout(lockdown, state_for_write(modified_raw, installed))
 
         # Verify the write took effect
         from unjiggle.device import read_layout as re_read
@@ -638,6 +647,11 @@ def suggest(api_key: str | None, model: str, apply_all: bool):
         ios_added = _read_back_check(verify, final_preview, before=layout)
         if ios_added is None:
             console.print("  [red]Write verification failed.[/red] The device layout did not match the preview.\n")
+            return
+        if ios_added and installed is not None:
+            _print_ios_added(ios_added, "preview", console)
+            console.print("  [red]Write verification failed.[/red] iOS put App Library apps on the home screen.")
+            console.print(f"  Backup saved at: {backup_path}\n", markup=False, soft_wrap=True)
             return
         console.print(f"  [dim]Verifying write... {verify.page_count} pages, {verify.total_apps} apps read back.[/dim]")
         if ios_added:
@@ -1085,7 +1099,9 @@ def demo():
 #    snapshot_id of the preview, and names the backup in an error after the write.
 #    json restore refuses a backup with no apps and returns undo_backup.
 # A new optional key does not change the version. For example, json apply and json
-# restore add "ios_added" only when iOS added apps to the home screen at the write.
+# restore add "ios_added" only when iOS added apps to the home screen at the write. On
+# iOS 27, that is an error, and the error has "ios_added". On iOS 27, json restore adds
+# "taken_off_home_screen" only when the backup does not have an app of the home screen.
 JSON_CONTRACT = 2
 
 # The real stdout while a json command runs. None outside a json command.
@@ -1800,6 +1816,18 @@ def _read_back_check(read_back, expected, before=None, *, apps_of_before: bool =
     return layout_engine.ios_added_apps(read_back, expected, before, apps_of_before=apps_of_before) or None
 
 
+def _json_installed_apps_for_write(lockdown, current):
+    """device.installed_apps_for_write() for a json command. Call it before the verified
+    backup, which ends with the last read of the layout. When it fails, the command
+    stops here: no backup, no recovery journal and no write."""
+    from unjiggle.device import WriteNotStarted, installed_apps_for_write
+
+    try:
+        return installed_apps_for_write(lockdown, current)
+    except WriteNotStarted as error:
+        _json_err(f"Not written: {error}.")
+
+
 def _print_ios_added(added: list[dict], reference: str, out: Console) -> None:
     """Tell the owner about the apps that iOS added at the write (safety.print_ios_added)."""
     from unjiggle.safety import print_ios_added
@@ -2350,16 +2378,26 @@ def json_restore(backup_file: str):
        back the layout that it had before the restore, the write had no effect, and the
        check fails.
 
+    On iOS 27, an app that iOS added means that the write was not complete, so the check
+    fails. The error names the apps in "ios_added". An app that is on the home screen
+    and not in the backup goes to the App Library. The output names each one in
+    "taken_off_home_screen".
+
     A backup file does not record the device, so this command cannot refuse a backup
     of a different iPhone.
     """
     from unjiggle.device import (
+        apps_taken_off,
         connect,
         parse_layout_state,
         read_layout,
         restore_layout_from_file,
+        state_for_write,
         write_layout,
     )
+
+    from unjiggle import layout_engine
+    from unjiggle.safety import print_taken_off
 
     if not Path(backup_file).is_file():
         _json_err(f"Backup not found: {backup_file}")
@@ -2378,11 +2416,12 @@ def json_restore(backup_file: str):
         _json_err(f"Not restored: the backup {backup_file} has no apps on the home screen. No changes made.")
 
     current = read_layout(lockdown)
+    installed = _json_installed_apps_for_write(lockdown, current)
     undo_backup = _json_verified_backup(lockdown, current)
     undo = f"To undo, restore {undo_backup}."
 
     try:
-        write_layout(lockdown, raw_state)
+        write_layout(lockdown, state_for_write(raw_state, installed))
         verify = read_layout(lockdown)
     except Exception as e:
         _json_err(f"Restore failed: {e}. {undo}", undo_backup=str(undo_backup))
@@ -2398,6 +2437,12 @@ def json_restore(backup_file: str):
             _json_err(
                 f"Restore verification failed: the layout on the iPhone does not match the backup. {undo}",
                 undo_backup=str(undo_backup),
+            )
+        if ios_added and installed is not None:
+            _json_err(
+                "Restore verification failed: iOS put apps from the App Library on the home screen."
+                f" {layout_engine.describe_ios_added(ios_added, 'backup')} {undo}",
+                undo_backup=str(undo_backup), ios_added=ios_added,
             )
         if ios_added:
             _print_ios_added(ios_added, "backup", _err_console)
@@ -2419,6 +2464,10 @@ def json_restore(backup_file: str):
     }
     if ios_added:
         restored["ios_added"] = ios_added
+    taken_off = apps_taken_off(current, verify) if installed is not None else []
+    if taken_off:
+        print_taken_off(taken_off, _err_console)
+        restored["taken_off_home_screen"] = taken_off
     _json_out(restored)
 
 
@@ -3143,7 +3192,7 @@ def json_apply_checked():
 def _json_write_checked(lockdown, device, layout, snapshot_id, expected_raw,
                         modified_raw, predicted_id, actual_destination_raw, requested):
     """One backup, durable recovery candidate, one write and exact raw readback."""
-    from unjiggle.device import read_layout, write_layout
+    from unjiggle.device import read_layout, state_for_write, write_layout
 
     if expected_raw == actual_destination_raw or snapshot_id == predicted_id:
         _json_err("Not written: the checked destination makes no change. No changes made.")
@@ -3152,6 +3201,7 @@ def _json_write_checked(lockdown, device, layout, snapshot_id, expected_raw,
     if device_id is None:
         _json_err("Not written: the connected iPhone has no reliable device identifier.")
 
+    installed = _json_installed_apps_for_write(lockdown, layout)
     backup_path = _json_verified_backup(lockdown, layout)
     try:
         backup_sha256 = _sha256_file(backup_path)
@@ -3185,7 +3235,7 @@ def _json_write_checked(lockdown, device, layout, snapshot_id, expected_raw,
                   backup=str(backup_path))
     undo = f"Backup saved at {backup_path}; review the current state before attempting recovery."
     try:
-        write_layout(lockdown, modified_raw)
+        write_layout(lockdown, state_for_write(modified_raw, installed))
         verify = read_layout(lockdown)
     except Exception as exc:
         _json_err(f"Write failed: {exc}. {undo}", backup=str(backup_path), journal=str(journal))
@@ -3307,7 +3357,7 @@ def json_restore_checked():
     successful in-memory check is not a guarantee of physical SpringBoard recovery.
     A failed write is never automatically retried.
     """
-    from unjiggle.device import parse_layout_state, read_layout, write_layout
+    from unjiggle.device import parse_layout_state, read_layout, state_for_write, write_layout
 
     try:
         request = _json.loads(_read_stdin())
@@ -3315,6 +3365,7 @@ def json_restore_checked():
         _json_err(f"Invalid JSON input: {exc}")
     lockdown, backup_path, raw_state, current = _checked_recovery_preflight(request, "Not restored")
 
+    installed = _json_installed_apps_for_write(lockdown, current)
     undo_backup = _json_verified_backup(lockdown, current)
     try:
         fresh = read_layout(lockdown)
@@ -3339,7 +3390,7 @@ def json_restore_checked():
         _json_err(f"Not restored: restore recovery journal could not be saved: {exc}. No changes made.",
                   undo_backup=str(undo_backup))
     try:
-        write_layout(lockdown, raw_state)
+        write_layout(lockdown, state_for_write(raw_state, installed))
         verify = read_layout(lockdown)
     except Exception as exc:
         _json_err(f"Checked restore failed: {exc}. Recovery requires manual review.", undo_backup=str(undo_backup), journal=str(journal))
@@ -3375,7 +3426,9 @@ def json_apply():
     4. The read-back check: the phone must read back as the preview. The only difference
        that it accepts is apps that iOS added to the home screen at the write, which
        were not on the home screen before it (layout_engine.ios_added_apps). The output
-       names them in "ios_added", and the command does not move them.
+       names them in "ios_added", and the command does not move them. On iOS 27, such an
+       app means that the write was not complete, so the check fails and the error has
+       "ios_added".
     The output has the backup path, for undo with `json restore`. After a failed write or
     a failed read-back check, the error also has it.
 
@@ -3391,7 +3444,8 @@ def json_apply():
     An explicit write test uses `unjiggle safety-test --write-roundtrip` and can
     change the layout. The default safety-test command only reads and backs up.
     """
-    from unjiggle.device import connect, read_layout, write_layout
+    from unjiggle import layout_engine
+    from unjiggle.device import connect, read_layout, state_for_write, write_layout
 
     ops, snapshot_id = _read_apply_operations()
 
@@ -3413,6 +3467,8 @@ def json_apply():
     if changes and write_problem:
         _json_err(f"Not written: {write_problem}. No changes made.")
 
+    installed = _json_installed_apps_for_write(lockdown, layout) if changes else None
+
     # The backup is also made when nothing changes. Then "backup" is always the path of
     # a backup of the layout before this command, which a client can restore.
     backup_path = _json_verified_backup(lockdown, layout)
@@ -3433,7 +3489,7 @@ def json_apply():
 
     undo = f"To undo, restore {backup_path}."
     try:
-        write_layout(lockdown, modified_raw)
+        write_layout(lockdown, state_for_write(modified_raw, installed))
         verify = read_layout(lockdown)
     except Exception as e:
         _json_err(f"Write failed: {e}. {undo}", backup=str(backup_path))
@@ -3442,6 +3498,12 @@ def json_apply():
         _json_err(
             f"Write verification failed: the layout on the iPhone does not match the preview. {undo}",
             backup=str(backup_path),
+        )
+    if ios_added and installed is not None:
+        _json_err(
+            "Write verification failed: iOS put apps from the App Library on the home screen."
+            f" {layout_engine.describe_ios_added(ios_added, 'preview')} {undo}",
+            backup=str(backup_path), ios_added=ios_added,
         )
     if ios_added:
         _print_ios_added(ios_added, "preview", _err_console)

@@ -534,6 +534,17 @@ def describe_ios_added(added: list[dict], reference: str) -> str:
     )
 
 
+def describe_taken_off(taken_off: list[dict]) -> str:
+    """A short message about the apps that a restore took off the home screen, because
+    the backup does not have them (device.apps_taken_off)."""
+    shown = ", ".join(app["name"] for app in taken_off)
+    return (
+        f"The backup does not have {'this app' if len(taken_off) == 1 else f'these {len(taken_off)} apps'},"
+        f" so the restore took {'it' if len(taken_off) == 1 else 'them'} off the home screen: {shown}."
+        " An app that is installed is still in the App Library."
+    )
+
+
 def compact_to_single_page(
     layout: HomeScreenLayout,
     keep_visible_bundle_ids: list[str],

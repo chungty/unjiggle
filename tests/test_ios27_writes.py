@@ -189,12 +189,172 @@ def test_older_ios_gets_the_state_as_it_is(monkeypatch, tmp_path, version):
 # --- Nothing is sent when the payload would be incomplete ----------------------
 
 
-def test_no_write_when_the_installed_apps_cannot_be_read(phone):
+def _no_lookup(phone):
     phone.lookup_fails = True
-    code, failure = checked_apply(MOVE)
-    assert code == 1
-    assert "No changes were sent to the phone" in failure["error"]
+
+
+def _lookup_without_a_home_screen_app(phone):
+    phone.lookup_omits = {"com.example.bank"}  # In a folder.
+
+
+@pytest.mark.parametrize("break_lookup", [_no_lookup, _lookup_without_a_home_screen_app])
+def test_no_write_no_backup_and_no_journal_when_the_installed_apps_are_not_complete(phone, break_lookup):
+    backup = safety.verified_backup(phone, device.read_layout(phone))
+    code, applied = checked_apply(MOVE)
+    assert code == 0, applied
+    files, written = sorted(safety.BACKUP_DIR.iterdir()), len(phone.written)
+    break_lookup(phone)
+
+    for code, failure in (
+        checked_apply(CREATE),
+        run("restore-checked", payload=applied["recovery"]),
+        run("apply", payload={"operations": [CREATE]}),
+        run("restore", str(backup)),
+    ):
+        assert code == 1
+        assert "No changes were sent to the phone" in failure["error"]
+        assert "backup" not in failure and "journal" not in failure
+    assert len(phone.written) == written
+    assert sorted(safety.BACKUP_DIR.iterdir()) == files
+
+
+@pytest.mark.parametrize("break_lookup", [_no_lookup, _lookup_without_a_home_screen_app])
+def test_the_text_commands_say_that_the_phone_did_not_change(phone, break_lookup):
+    backup = safety.verified_backup(phone, device.read_layout(phone))
+    break_lookup(phone)
+    for args in (["restore", str(backup)], ["safety-test", "--write-roundtrip"]):
+        result = CliRunner().invoke(cli.main, args, input="y\n")
+        assert result.exit_code == 1
+        assert "No changes were sent to the phone" in result.output
+        assert "may have changed" not in result.output
     assert phone.written == []
+
+
+def test_icons_that_the_lookup_can_omit_do_not_stop_a_write(phone):
+    """An offloaded app (only a placeholder), a web shortcut and a second icon."""
+    phone.state[1] += [
+        app(OFFLOADED),
+        {"displayIdentifier": "0123ABCD", "displayName": "Shortcut"},
+        {**app("com.example.clip"), "displayIdentifier": "6D1B2C4E-0000-4000-8000-000000000000"},
+    ]
+    code, applied = checked_apply(MOVE)
+    assert code == 0, applied
+
+
+# --- An incomplete lookup that only the read-back can find ---------------------
+
+
+def test_apply_fails_when_ios_adds_a_library_app(phone):
+    phone.lookup_omits = {LIBRARY_USER}
+    code, failure = run("apply", payload={"operations": [MOVE]})
+    assert code == 1
+    assert [added["bundle_id"] for added in failure["ios_added"]] == [LIBRARY_USER]
+    assert "App Library" in failure["error"] and failure["backup"] in failure["error"]
+
+    # The home screen now shows the app that the lookup omits, so the undo does not write.
+    code, stopped = run("restore", failure["backup"])
+    assert code == 1
+    assert LIBRARY_USER in stopped["error"] and "No changes were sent" in stopped["error"]
+    assert len(phone.written) == 1
+
+    phone.lookup_omits = set()
+    code, restored = run("restore", failure["backup"])
+    assert code == 0, restored
+    assert [app["bundle_id"] for app in restored["taken_off_home_screen"]] == [LIBRARY_USER]
+    assert phone.state == ON_HOME_SCREEN
+
+
+def test_restore_fails_when_ios_adds_a_library_app(phone):
+    code, applied = run("apply", payload={"operations": [MOVE]})
+    assert code == 0, applied
+    phone.lookup_omits = {LIBRARY_USER}
+    code, failure = run("restore", applied["backup"])
+    assert code == 1
+    assert [added["bundle_id"] for added in failure["ios_added"]] == [LIBRARY_USER]
+    assert failure["undo_backup"] in failure["error"]
+
+
+def test_the_text_apply_fails_when_ios_adds_a_library_app(phone, monkeypatch):
+    from types import SimpleNamespace
+
+    from unjiggle import analyzer
+
+    observation = SimpleNamespace(operations=[analyzer.LayoutOperation(**MOVE)])
+    phone.lookup_omits = {LIBRARY_USER}
+    monkeypatch.setattr(analyzer, "analyze", lambda *args, **kwargs: SimpleNamespace(
+        observations=[observation], personality=None))
+    result = CliRunner().invoke(cli.main, ["suggest", "--api-key", "x", "--apply-all"], input="y\n")
+    assert "Write verification failed" in result.output, result.output
+    assert "Done!" not in result.output
+
+
+# --- The layout changes during the lookup --------------------------------------
+
+
+@pytest.mark.parametrize("command", ["apply", "apply-checked", "restore", "restore-checked", "text restore",
+                                     "round trip"])
+def test_a_move_during_the_lookup_is_not_overwritten(phone, command):
+    backup = safety.verified_backup(phone, device.read_layout(phone))
+    code, applied = checked_apply(CREATE)
+    assert code == 0, applied
+    written = len(phone.written)
+
+    def move_an_icon():
+        phone.during_lookup = lambda: None
+        phone.state[1].reverse()
+
+    phone.during_lookup = move_an_icon
+    text = {"text restore": ["restore", str(backup)], "round trip": ["safety-test", "--write-roundtrip"]}
+    if command in text:
+        code = CliRunner().invoke(cli.main, text[command], input="y\n").exit_code
+    elif command == "apply-checked":
+        code, _ = checked_apply(MOVE)
+    else:
+        args = [str(backup)] if command == "restore" else []
+        payload = {"apply": {"operations": [MOVE]}, "restore-checked": applied["recovery"]}.get(command)
+        code, _ = run(command, *args, payload=payload)
+    assert code == 1
+    assert len(phone.written) == written
+
+
+# --- A restore of a backup that is older than an app or than iOS 27 ------------
+
+
+def test_restore_names_the_apps_that_it_takes_off_the_home_screen(phone):
+    backup = safety.verified_backup(phone, device.read_layout(phone))
+    phone.install("com.example.fresh")
+
+    code, restored = run("restore", str(backup))
+    assert code == 0, restored
+    assert restored["taken_off_home_screen"] == [{"bundle_id": "com.example.fresh", "name": "Fresh"}]
+    assert phone.state == ON_HOME_SCREEN
+
+    phone.state[-1].append(app("com.example.fresh"))
+    result = CliRunner().invoke(cli.main, ["restore", str(backup)], input="y\n")
+    assert result.exit_code == 0, result.output
+    assert "Restore verified" in result.output and "Fresh" in result.output
+
+    code, restored = run("restore", str(backup))
+    assert code == 0, restored
+    assert "taken_off_home_screen" not in restored
+
+
+def test_restore_of_an_old_folder_backup_is_verified(phone, tmp_path):
+    old = copy.deepcopy(ON_HOME_SCREEN)
+    for item in old[1]:
+        if item.get("listType") == "folder":
+            del item["listType"]
+            item["iconType"] = "folder"
+    backup = tmp_path / "old.json"
+    backup.write_text(json.dumps(old, default=str))
+
+    result = CliRunner().invoke(cli.main, ["restore", str(backup)], input="y\n")
+    assert result.exit_code == 0, result.output
+    assert "Restore verified" in result.output
+
+    code, restored = run("restore", str(backup))
+    assert code == 0, restored
+    assert phone.state == ON_HOME_SCREEN
 
 
 @pytest.mark.parametrize("version", ["Unknown", "", None])

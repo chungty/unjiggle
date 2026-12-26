@@ -425,14 +425,41 @@ def read_installed_apps(lockdown, layout: HomeScreenLayout) -> InstalledAppInven
 DICT_ICON_STATE_SINCE_IOS = 27
 
 
+class WriteNotStarted(RuntimeError):
+    """A write that stopped before the phone got anything. The layout is unchanged."""
+
+
 def _ios_major(lockdown) -> int:
     """The iOS major version of the connected phone. The two forms of a write are not
     interchangeable, so an unknown version stops the write."""
     version = lockdown.all_values.get("ProductVersion")
     major = str(version or "").strip().split(".")[0]
     if not major.isdecimal():
-        raise RuntimeError("The iOS version of the phone is unknown. No changes were sent to the phone")
+        raise WriteNotStarted("The iOS version of the phone is unknown. No changes were sent to the phone")
     return int(major)
+
+
+class _IOS27State(dict):
+    """A result of icon_state_for_ios27(), which write_layout() sends as it is."""
+
+
+def _mark_folder_for_ios27(item) -> None:
+    """Give a folder of an old backup the key that iOS 27 writes and reads back."""
+    if is_folder_entry(item):
+        item["listType"] = "folder"
+        if item.get("iconType") == "folder":
+            del item["iconType"]
+
+
+def read_back_on_ios27(state):
+    """A copy of a list state as iOS 27 reads it back after a correct write: a folder of
+    an old backup comes back with listType "folder" and without iconType "folder"."""
+    state = copy.deepcopy(state)
+    if isinstance(state, list):
+        for page in state:
+            for item in page:
+                _mark_folder_for_ios27(item)
+    return state
 
 
 def icon_state_for_ios27(state, installed_ids) -> dict:
@@ -452,9 +479,9 @@ def icon_state_for_ios27(state, installed_ids) -> dict:
     backup, so a restore leaves the app in the App Library.
     """
     if isinstance(state, dict):
-        payload = copy.deepcopy(state)
+        payload = _IOS27State(copy.deepcopy(state))
     elif isinstance(state, list):
-        payload = {"buttonBar": copy.deepcopy(state[0]) if state else [], "iconLists": copy.deepcopy(state[1:])}
+        payload = _IOS27State({"buttonBar": copy.deepcopy(state[0]) if state else [], "iconLists": copy.deepcopy(state[1:])})
     else:
         raise TypeError(f"Unexpected icon state format: {type(state)}")
     payload.setdefault("buttonBar", [])
@@ -462,10 +489,7 @@ def icon_state_for_ios27(state, installed_ids) -> dict:
 
     for page in [payload["buttonBar"], *payload["iconLists"]]:
         for item in page:
-            if is_folder_entry(item):
-                item["listType"] = "folder"
-                if item.get("iconType") == "folder":
-                    del item["iconType"]
+            _mark_folder_for_ios27(item)
 
     shown = set(parse_layout_state(payload).all_bundle_ids)
     hidden = [*payload.get("ignored", []), *sorted(installed_ids)]
@@ -473,9 +497,26 @@ def icon_state_for_ios27(state, installed_ids) -> dict:
     return payload
 
 
-def _installed_app_ids(lockdown) -> set[str]:
-    """The IDs of the User and System apps on the phone, with placeholders: the icons of
-    offloaded apps, which SpringBoard can also put back on the home screen."""
+def installed_apps_for_write(lockdown, current: HomeScreenLayout | None = None) -> frozenset[str] | None:
+    """The installed apps that a write needs on iOS 27 and later, or None when the phone
+    takes the state as it is (iOS 26 and older, where nothing is read).
+
+    The result has the IDs of the User and System apps, with placeholders: the icons of
+    offloaded apps, which SpringBoard can also put back on the home screen.
+
+    Call this before the last read of the layout. The lookup takes time, and a change
+    that the owner makes in that time must not be overwritten.
+
+    Raises WriteNotStarted when the apps cannot be read, or when the answer is not
+    complete: ``current`` shows the plain icon of an app that the phone did not list, as
+    an app or as a placeholder. Such an answer can also omit App Library apps, and
+    SpringBoard would put those on the home screen. A pinned icon and a second icon of
+    an app do not count. An answer that omits only App Library apps cannot be seen here.
+    The read-back check after the write finds that case.
+    """
+    if _ios_major(lockdown) < DICT_ICON_STATE_SINCE_IOS:
+        return None
+
     from pymobiledevice3.services.installation_proxy import InstallationProxyService
 
     async def _read():
@@ -485,33 +526,72 @@ def _installed_app_ids(lockdown) -> set[str]:
                 await service.get_apps(application_type="Any", show_placeholders=True),
             ]
 
-    ids = set()
-    for records in _run(_read()):
-        if not isinstance(records, Mapping) or not records:
-            raise ValueError("Installed-app response is missing or empty")
-        for bundle_id, data in records.items():
-            if data.get("ApplicationType") in (None, "User", "System"):
-                ids.add(bundle_id)
-    return ids
+    listed = {}
+    try:
+        for records in _run(_read()):
+            if not isinstance(records, Mapping) or not records:
+                raise ValueError("Installed-app response is missing or empty")
+            listed.update(records)
+        installed = frozenset(
+            bundle_id for bundle_id, data in listed.items()
+            if data.get("ApplicationType") in (None, "User", "System")
+        )
+    except Exception as error:
+        raise WriteNotStarted(
+            f"The installed apps could not be read: {error}. No changes were sent to the phone"
+        ) from error
+
+    # An app of any type counts as listed, also one that never goes to the App Library.
+    missing = [] if current is None else sorted({
+        app.bundle_id for app in _shown_apps(current) if app.plain_entry and app.bundle_id not in listed
+    })
+    if missing:
+        raise WriteNotStarted(
+            "The phone's list of installed apps is not complete. It does not have "
+            f"{', '.join(missing[:3])}{' and others' if len(missing) > 3 else ''}, which the home screen shows. "
+            "No changes were sent to the phone"
+        )
+    return installed
+
+
+def _shown_apps(layout: HomeScreenLayout) -> list[AppItem]:
+    """Each app icon in the dock, on a page and in a folder."""
+    apps = []
+    for item in [*layout.dock, *(item for page in layout.pages for item in page)]:
+        if item.app:
+            apps.append(item.app)
+        elif item.folder:
+            apps.extend(app for page in item.folder.pages for app in page)
+    return apps
+
+
+def apps_taken_off(before: HomeScreenLayout, after: HomeScreenLayout) -> list[dict]:
+    """The apps that ``before`` shows and ``after`` does not, as [{"bundle_id", "name"}]."""
+    shown = set(after.all_bundle_ids)
+    names = {
+        app.bundle_id: app.display_name or app.bundle_id.split(".")[-1]
+        for app in _shown_apps(before) if app.bundle_id not in shown
+    }
+    return [{"bundle_id": bundle_id, "name": name} for bundle_id, name in names.items()]
+
+
+def state_for_write(state, installed: frozenset[str] | None):
+    """The form of ``state`` that write_layout() sends. ``installed`` is the result of
+    installed_apps_for_write(): None gives ``state`` itself."""
+    return state if installed is None else icon_state_for_ios27(state, installed)
 
 
 def write_layout(lockdown, state) -> None:
     """Write a layout state back to the device.
 
-    On iOS 27 and later, the phone gets the form of icon_state_for_ios27(). When the
-    installed apps cannot be read, nothing is written: without the full list,
-    SpringBoard would put App Library apps on the home screen.
+    On iOS 27 and later, the phone gets the form of icon_state_for_ios27(). A caller
+    prepares that form with state_for_write(). A state that is not prepared is prepared
+    here, so no caller can send a list to iOS 27.
     """
     from pymobiledevice3.services.springboard import SpringBoardServicesService
 
-    if _ios_major(lockdown) >= DICT_ICON_STATE_SINCE_IOS:
-        try:
-            installed_ids = _installed_app_ids(lockdown)
-        except Exception as error:
-            raise RuntimeError(
-                f"The installed apps could not be read: {error}. No changes were sent to the phone"
-            ) from error
-        state = icon_state_for_ios27(state, installed_ids)
+    if not isinstance(state, _IOS27State):
+        state = state_for_write(state, installed_apps_for_write(lockdown))
 
     async def _write():
         async with SpringBoardServicesService(lockdown) as sbs:

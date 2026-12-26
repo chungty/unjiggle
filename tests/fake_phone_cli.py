@@ -54,6 +54,7 @@ def _write_layout(_lockdown, state):
 device.connect = _connect
 device.read_layout = _read_layout
 device.write_layout = _write_layout
+device.installed_apps_for_write = lambda _lockdown, _current=None: None  # The phone has iOS 26.
 itunes.enrich_layout = lambda layout, progress_callback=None: METADATA
 screentime.get_usage = lambda bundle_ids=None, iphone_only=True: {}
 safety.BACKUP_DIR = Path(os.environ["FAKE_PHONE_BACKUPS"])
