@@ -534,6 +534,31 @@ def describe_ios_added(added: list[dict], reference: str) -> str:
     )
 
 
+def describe_taken_off(taken_off: list[dict], in_backup=frozenset()) -> str:
+    """A short message about the apps that a restore took off the home screen
+    (device.apps_taken_off), because the backup does not have them. ``in_backup`` has the
+    IDs of the backup. After a failed restore, an app can be gone although it is there."""
+    lost = ", ".join(app["name"] for app in taken_off if app["bundle_id"] in in_backup)
+    if lost:
+        taken_off = [app for app in taken_off if app["bundle_id"] not in in_backup]
+        lost = f"The backup has these icons, but they are gone from the home screen: {lost}."
+        return f"{lost} {describe_taken_off(taken_off)}" if taken_off else lost
+    shown = ", ".join(app["name"] for app in taken_off)
+    text = (
+        f"The backup does not have {'this icon' if len(taken_off) == 1 else f'these {len(taken_off)} icons'},"
+        f" so the restore took {'it' if len(taken_off) == 1 else 'them'} off the home screen: {shown}."
+    )
+    gone = [app["name"] for app in taken_off if app.get("in_app_library") is False]
+    if len(gone) < len(taken_off):
+        text += " An app that is installed is still in the App Library."
+    if gone:
+        text += (
+            f" The App Library cannot hold {', '.join(gone)}. To get"
+            f" {'it' if len(gone) == 1 else 'them'} back, add {'it' if len(gone) == 1 else 'them'} again on the phone."
+        )
+    return text
+
+
 def compact_to_single_page(
     layout: HomeScreenLayout,
     keep_visible_bundle_ids: list[str],

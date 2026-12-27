@@ -164,6 +164,16 @@ def print_ios_added(added: list[dict], reference: str, out: Console | None = Non
     )
 
 
+def print_taken_off(taken_off: list[dict], out: Console | None = None, in_backup=frozenset()) -> None:
+    """Tell the owner about the apps that a restore took off the home screen, on one
+    line (see print_ios_added for the markup)."""
+    from unjiggle.layout_engine import describe_taken_off
+
+    (out or console).print(
+        f"  {describe_taken_off(taken_off, in_backup)}", markup=False, emoji=False, highlight=False, soft_wrap=True,
+    )
+
+
 def test_restore_roundtrip(lockdown, backup_path: Path) -> bool:
     """Write the current layout and check for an identical read-back.
 
@@ -171,8 +181,16 @@ def test_restore_roundtrip(lockdown, backup_path: Path) -> bool:
     SpringBoard can change the layout even when the input is unchanged.
     Returns False for any difference; never retries or writes a rollback.
     """
-    from unjiggle.device import read_layout, write_layout
+    from unjiggle.device import (
+        installed_apps_for_write,
+        parse_layout_state,
+        read_layout,
+        restore_layout_from_file,
+        state_for_write,
+        write_layout,
+    )
 
+    installed = installed_apps_for_write(lockdown, parse_layout_state(restore_layout_from_file(backup_path)))
     console.print("  [dim]Reading current layout...[/dim]")
     before = read_layout(lockdown)
     before_json = json.dumps(before.raw, indent=2, default=str)
@@ -182,7 +200,7 @@ def test_restore_roundtrip(lockdown, backup_path: Path) -> bool:
         return False
 
     console.print("  [yellow]Writing the current layout. iOS may add or move icons.[/yellow]")
-    write_layout(lockdown, before.raw)
+    write_layout(lockdown, state_for_write(before.raw, installed))
 
     console.print("  [dim]Reading layout again to verify...[/dim]")
     after = read_layout(lockdown)
@@ -234,7 +252,17 @@ def restore_from_backup(lockdown, backup_path: Path) -> bool:
     extra apps and metadata-only differences also fail. Refuses an empty backup,
     backs up the current layout first, and restores icon dates to their original type.
     """
-    from unjiggle.device import parse_layout_state, read_layout, restore_layout_from_file, write_layout
+    from unjiggle.device import (
+        WriteNotStarted,
+        apps_taken_off,
+        installed_apps_for_write,
+        parse_layout_state,
+        read_back_on_ios27,
+        read_layout,
+        restore_layout_from_file,
+        state_for_write,
+        write_layout,
+    )
 
     if not backup_path.exists():
         console.print(f"  [red]Backup file not found: {backup_path}[/red]")
@@ -253,7 +281,12 @@ def restore_from_backup(lockdown, backup_path: Path) -> bool:
     console.print("  [dim]Backing up the current layout first...[/dim]")
     try:
         current = read_layout(lockdown)
+        # Before the backup, because the backup ends with the last read of the layout.
+        installed = installed_apps_for_write(lockdown, current, restoring=True)
         undo_path = verified_backup(lockdown, current)
+    except WriteNotStarted as e:
+        console.print(f"  Nothing was restored. {e}.", style="red", markup=False, highlight=False, soft_wrap=True)
+        return False
     except Exception as e:
         console.print(f"  [red]Backup failed: {e}. Nothing was restored.[/red]")
         return False
@@ -261,7 +294,7 @@ def restore_from_backup(lockdown, backup_path: Path) -> bool:
 
     try:
         console.print("  [dim]Restoring layout from backup...[/dim]")
-        write_layout(lockdown, state)
+        write_layout(lockdown, state_for_write(state, installed))
 
         console.print("  [dim]Verifying restore...[/dim]")
         restored = read_layout(lockdown)
@@ -271,11 +304,19 @@ def restore_from_backup(lockdown, backup_path: Path) -> bool:
         console.print(f"  Requested backup: {backup_path}", markup=False, highlight=False, soft_wrap=True)
         console.print(f"  Layout before this restore: {undo_path}", markup=False, highlight=False, soft_wrap=True)
         return False
-    restored_json = json.dumps(restored.raw, default=str)
-    expected_json = json.dumps(state, default=str)
+    if installed is None:
+        restored_json = json.dumps(restored.raw, default=str)
+        expected_json = json.dumps(state, default=str)
+    else:
+        # iOS 27 reads an old folder back with another key, in a place of its own.
+        restored_json = json.dumps(restored.raw, default=str, sort_keys=True)
+        expected_json = json.dumps(read_back_on_ios27(state), default=str, sort_keys=True)
 
+    taken_off = apps_taken_off(current, restored) if installed is not None else []
     if restored_json == expected_json:
         console.print("  [green]Restore verified.[/green] The phone currently matches the backup.")
+        if taken_off:
+            print_taken_off(taken_off)
         console.print("  This does not guarantee that the layout will stay the same after a reboot.")
         return True
     # iOS can add an app from the App Library to the home screen at the write. As in
@@ -286,6 +327,8 @@ def restore_from_backup(lockdown, backup_path: Path) -> bool:
     ios_added = ios_added_apps(restored, expected, current, apps_of_before=False)
     if ios_added:
         print_ios_added(ios_added, "backup")
+    if taken_off:
+        print_taken_off(taken_off, in_backup=set(expected.all_bundle_ids))
     console.print("  [red]Restore verification failed.[/red] The read-back state does not match the backup.")
     console.print("  Keep both backups. Do not retry or restore automatically; another write may change the layout again.")
     return False

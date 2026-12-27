@@ -6,12 +6,16 @@ iOS 26 format: get_icon_state() returns a flat list of lists.
   - Each item is a dict with bundleIdentifier, displayName, iconType, etc.
   - Folders have iconLists with nested app dicts
   - Widgets have elementType: "widget" or iconType: "custom"
+
+iOS 27 reads the same way, but a write needs another form (see icon_state_for_ios27).
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
+import os
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -50,12 +54,50 @@ def _run(coro):
     return _get_loop().run_until_complete(coro)
 
 
+# The identifier of the one iPhone that connect() may use (see pin_device). Without this
+# file, connect() uses any iPhone.
+PIN_FILE = Path.home() / ".unjiggle" / "pinned-device"
+
+
+class PinnedDeviceError(RuntimeError):
+    """The pinned iPhone is not there, or its pin cannot be read. No other iPhone is used."""
+
+
+def _pinned_udid() -> str | None:
+    """The identifier in PIN_FILE, or None without a pin. A pin that cannot be read stops
+    the command, because it must never lead to another iPhone."""
+    try:
+        udid = PIN_FILE.read_text().strip()
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as error:
+        raise PinnedDeviceError("The pinned iPhone is unknown, because the pin file cannot be read") from error
+    if not udid:
+        raise PinnedDeviceError("The pinned iPhone is unknown, because the pin file is empty")
+    return udid
+
+
+def _same_udid(first: str, second: str) -> bool:
+    """Newer identifiers have a hyphen, which usbmux can leave out."""
+    return first.replace("-", "").lower() == second.replace("-", "").lower()
+
+
 def connect() -> tuple:
-    """Connect to the first USB-attached iPhone. Returns (lockdown_client, device_info)."""
+    """Connect to an iPhone. Returns (lockdown_client, device_info).
+
+    Without a pin, this is the first iPhone on USB, or one that the Mac sees over Wi-Fi
+    when no iPhone is on USB. With a pin (see pin_device), it is only the pinned iPhone,
+    and only over USB. Each service of the connection then uses the same iPhone and USB.
+    """
+    pinned = _pinned_udid()
+    return _connect() if pinned is None else _connect_over_usb(pinned)
+
+
+def _connect(**selection) -> tuple:
     from pymobiledevice3.lockdown import create_using_usbmux
 
     reset_connection()  # Fresh loop for each connect
-    lockdown = _run(create_using_usbmux())
+    lockdown = _run(create_using_usbmux(**selection))
     info = DeviceInfo(
         name=lockdown.all_values.get("DeviceName", "Unknown"),
         model=lockdown.all_values.get("ProductType", "Unknown"),
@@ -63,6 +105,63 @@ def connect() -> tuple:
         udid=str(lockdown.all_values.get("UniqueDeviceID", "Unknown")),
     )
     return lockdown, info
+
+
+def _connect_over_usb(udid: str) -> tuple:
+    from pymobiledevice3.exceptions import DeviceNotFoundError, NoDeviceConnectedError
+
+    try:
+        lockdown, info = _connect(serial=udid, connection_type="USB")
+    except (DeviceNotFoundError, NoDeviceConnectedError):
+        # The library's error holds the identifier, so it is not chained.
+        raise PinnedDeviceError(
+            "The pinned iPhone is not connected with a cable. No other iPhone was used"
+        ) from None
+    if not _same_udid(info.udid, udid):
+        raise PinnedDeviceError("The connected iPhone is not the pinned iPhone. Nothing was read or changed")
+    return lockdown, info
+
+
+def pin_device() -> DeviceInfo:
+    """Record the iPhone on USB as the only one that connect() may use, until unpin_device().
+
+    The pin is for a session that must not reach another iPhone, for example when the cable
+    comes out. It applies to every command and program that uses this package for this
+    user. The identifier stays in PIN_FILE, which only this user can read. Raises
+    PinnedDeviceError when another iPhone is already pinned, or when USB does not have
+    exactly one iPhone.
+    """
+    from pymobiledevice3.usbmux import list_devices
+
+    pinned = _pinned_udid()
+    if pinned is not None:
+        return _connect_over_usb(pinned)[1]
+    reset_connection()
+    serials = {device.serial for device in _run(list_devices()) if device.is_usb}
+    if len(serials) != 1:
+        raise PinnedDeviceError(
+            f"{len(serials) or 'No'} iPhones are connected with a cable. Connect only the one to pin"
+        )
+    _, info = _connect_over_usb(serials.pop())
+    PIN_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # A new file under another name, so that PIN_FILE never holds a part of the identifier.
+    draft = PIN_FILE.with_name(f"{PIN_FILE.name}.{os.getpid()}")
+    try:
+        with os.fdopen(os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as output:
+            output.write(info.udid)
+        os.replace(draft, PIN_FILE)
+    finally:
+        draft.unlink(missing_ok=True)
+    return info
+
+
+def unpin_device() -> bool:
+    """Remove the pin. False when there was none."""
+    try:
+        PIN_FILE.unlink()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def is_widget_entry(raw_item) -> bool:
@@ -417,9 +516,196 @@ def read_installed_apps(lockdown, layout: HomeScreenLayout) -> InstalledAppInven
     return reconcile_installed_apps(records, layout, placeholders)
 
 
+# The first iOS version whose SpringBoard needs the form of icon_state_for_ios27().
+# Older versions get the state in the form in which the phone gave it.
+DICT_ICON_STATE_SINCE_IOS = 27
+
+
+class WriteNotStarted(RuntimeError):
+    """A write that stopped before the phone got anything. The layout is unchanged."""
+
+
+def _ios_major(lockdown) -> int:
+    """The iOS major version of the connected phone. The two forms of a write are not
+    interchangeable, so an unknown version stops the write."""
+    version = lockdown.all_values.get("ProductVersion")
+    major = str(version or "").strip().split(".")[0]
+    if not major.isdecimal():
+        raise WriteNotStarted("The iOS version of the phone is unknown. No changes were sent to the phone")
+    return int(major)
+
+
+class _IOS27State(dict):
+    """A result of icon_state_for_ios27(), which write_layout() sends as it is."""
+
+
+def _mark_folder_for_ios27(item) -> None:
+    """Give a folder of an old backup the key that iOS 27 writes and reads back."""
+    if is_folder_entry(item):
+        item["listType"] = "folder"
+        if item.get("iconType") == "folder":
+            del item["iconType"]
+
+
+def read_back_on_ios27(state):
+    """A copy of a list state as iOS 27 reads it back after a correct write: a folder of
+    an old backup comes back with listType "folder" and without iconType "folder"."""
+    state = copy.deepcopy(state)
+    if isinstance(state, list):
+        for page in state:
+            for item in page:
+                _mark_folder_for_ios27(item)
+    return state
+
+
+def icon_state_for_ios27(state, installed_ids) -> dict:
+    """The dict form of an icon state that SpringBoard needs for a write on iOS 27.
+
+    Reported and verified on iOS 27.0 by Lxxyx (chungty/unjiggle#4):
+
+    - A list has no place for the App Library, so SpringBoard puts each app that the
+      list leaves out back on the home screen. The dict names those apps in "ignored".
+    - getIconState does not return "ignored", so it is made here: the ``installed_ids``
+      that the state does not show in the dock, on a page or in a folder. System apps
+      count too. A widget does not show its app.
+    - SpringBoard drops a folder with iconType "folder". It needs listType "folder".
+
+    The result is only for the write. The phone reads back as a list, so callers compare
+    the read-back with ``state``. An app installed after a backup was made is not in that
+    backup, so a restore leaves the app in the App Library.
+    """
+    if isinstance(state, dict):
+        payload = _IOS27State(copy.deepcopy(state))
+    elif isinstance(state, list):
+        payload = _IOS27State({"buttonBar": copy.deepcopy(state[0]) if state else [], "iconLists": copy.deepcopy(state[1:])})
+    else:
+        raise TypeError(f"Unexpected icon state format: {type(state)}")
+    payload.setdefault("buttonBar", [])
+    payload.setdefault("iconLists", [])
+
+    for page in [payload["buttonBar"], *payload["iconLists"]]:
+        for item in page:
+            _mark_folder_for_ios27(item)
+
+    shown = set(parse_layout_state(payload).all_bundle_ids)
+    hidden = [*payload.get("ignored", []), *sorted(installed_ids)]
+    payload["ignored"] = [app_id for app_id in dict.fromkeys(hidden) if app_id not in shown]
+    return payload
+
+
+def installed_apps_for_write(
+    lockdown, current: HomeScreenLayout | None = None, *, restoring: bool = False,
+) -> frozenset[str] | None:
+    """The installed apps that a write needs on iOS 27 and later, or None when the phone
+    takes the state as it is (iOS 26 and older, where nothing is read).
+
+    The result has the IDs of the User and System apps, with placeholders: the icons of
+    offloaded apps, which SpringBoard can also put back on the home screen.
+
+    Call this before the last read of the layout. The lookup takes time, and a change
+    that the owner makes in that time must not be overwritten.
+
+    Raises WriteNotStarted when the apps cannot be read. For a new layout, it also raises
+    when the answer is not complete: ``current`` shows the plain icon of an app that the
+    phone did not list, as an app or as a placeholder. Such an answer can also omit App
+    Library apps, and SpringBoard would put those on the home screen. A pinned icon and
+    a second icon of an app do not count. An answer that omits only App Library apps
+    cannot be seen here. The read-back check after the write finds that case.
+
+    ``restoring`` is True for a write that puts a backup back. This check must not block
+    the way back, so the result then has each plain app that ``current`` shows, listed or
+    not. An app that the backup does not have goes to the App Library.
+    """
+    if _ios_major(lockdown) < DICT_ICON_STATE_SINCE_IOS:
+        return None
+
+    from pymobiledevice3.services.installation_proxy import InstallationProxyService
+
+    async def _read():
+        async with InstallationProxyService(lockdown) as service:
+            return [
+                await service.get_apps(application_type="Any"),
+                await service.get_apps(application_type="Any", show_placeholders=True),
+            ]
+
+    listed = {}
+    try:
+        for records in _run(_read()):
+            if not isinstance(records, Mapping) or not records:
+                raise ValueError("Installed-app response is missing or empty")
+            listed.update(records)
+        installed = frozenset(
+            bundle_id for bundle_id, data in listed.items()
+            if data.get("ApplicationType") in (None, "User", "System")
+        )
+    except Exception as error:
+        raise WriteNotStarted(
+            f"The installed apps could not be read: {error}. No changes were sent to the phone"
+        ) from error
+
+    shown = {} if current is None else {
+        app.bundle_id: app.display_name or app.bundle_id for app in _shown_apps(current) if app.plain_entry
+    }
+    if restoring:
+        return installed | shown.keys()
+    # An app of any type counts as listed, also one that never goes to the App Library.
+    missing = sorted(shown.keys() - listed.keys())
+    if missing:
+        names = ", ".join(f"{shown[b]} ({b})" if shown[b] != b else b for b in missing[:3])
+        raise WriteNotStarted(
+            f"The home screen shows {names}{' and others' if len(missing) > 3 else ''}, but the phone's list of"
+            " installed apps does not have it. With an incomplete list, iOS can put App Library apps on the home"
+            " screen. No changes were sent to the phone. Try again. If you see this again for the same icon, a"
+            " company or school can manage it. Then remove that icon from the home screen before a new layout."
+            " You can still restore a backup"
+        )
+    return installed
+
+
+def _shown_apps(layout: HomeScreenLayout) -> list[AppItem]:
+    """Each app icon in the dock, on a page and in a folder."""
+    apps = []
+    for item in [*layout.dock, *(item for page in layout.pages for item in page)]:
+        if item.app:
+            apps.append(item.app)
+        elif item.folder:
+            apps.extend(app for page in item.folder.pages for app in page)
+    return apps
+
+
+def apps_taken_off(before: HomeScreenLayout, after: HomeScreenLayout) -> list[dict]:
+    """The icons that ``before`` shows and ``after`` does not, as [{"bundle_id", "name"}].
+
+    A pinned icon (is_pinned_entry), such as a web shortcut, also has
+    "in_app_library": False, because the App Library cannot hold it.
+    """
+    shown = set(after.all_bundle_ids)
+    taken_off: dict[str, dict] = {}
+    for app in _shown_apps(before):
+        if app.bundle_id in shown or (app.bundle_id in taken_off and app.pinned):
+            continue
+        entry = {"bundle_id": app.bundle_id, "name": app.display_name or app.bundle_id.split(".")[-1]}
+        taken_off[app.bundle_id] = {**entry, "in_app_library": False} if app.pinned else entry
+    return list(taken_off.values())
+
+
+def state_for_write(state, installed: frozenset[str] | None):
+    """The form of ``state`` that write_layout() sends. ``installed`` is the result of
+    installed_apps_for_write(): None gives ``state`` itself."""
+    return state if installed is None else icon_state_for_ios27(state, installed)
+
+
 def write_layout(lockdown, state) -> None:
-    """Write a layout state back to the device."""
+    """Write a layout state back to the device.
+
+    On iOS 27 and later, the phone gets the form of icon_state_for_ios27(). A caller
+    prepares that form with state_for_write(). A state that is not prepared is prepared
+    here, so no caller can send a list to iOS 27.
+    """
     from pymobiledevice3.services.springboard import SpringBoardServicesService
+
+    if not isinstance(state, _IOS27State):
+        state = state_for_write(state, installed_apps_for_write(lockdown))
 
     async def _write():
         async with SpringBoardServicesService(lockdown) as sbs:

@@ -39,6 +39,7 @@ class MemoryLockdown:
     def __init__(self, service):
         self.service = service
         self.started = []
+        self.all_values = {"ProductVersion": "26.0"}
 
     async def start_lockdown_service(self, name, *, include_escrow_bag=False):
         self.started.append(name)

@@ -15,11 +15,24 @@ from unjiggle.models import (
 @pytest.fixture(autouse=True)
 def _nothing_goes_to_the_home_folder(monkeypatch, tmp_path):
     """No test writes a backup or a report to ~/.unjiggle."""
-    from unjiggle import cli, safety
+    from unjiggle import cli, device, safety
 
+    monkeypatch.setattr(device, "PIN_FILE", tmp_path / ".unjiggle" / "pinned-device")
     monkeypatch.setattr(safety, "BACKUP_DIR", tmp_path / ".unjiggle" / "backups")
     monkeypatch.setattr(cli, "UNJIGGLE_DIR", tmp_path / ".unjiggle")
     monkeypatch.setattr(cli, "BACKUP_DIR", tmp_path / ".unjiggle" / "backups")
+
+
+@pytest.fixture(autouse=True)
+def _a_stand_in_lockdown_is_an_older_phone(monkeypatch):
+    """Many tests replace the device functions and use None or a text such as "LOCKDOWN"
+    as the connection. It has no iOS version. Those tests are about iOS 26 and older, where a
+    write reads no installed apps."""
+    from unjiggle import device
+
+    real = device.installed_apps_for_write
+    monkeypatch.setattr(device, "installed_apps_for_write", lambda lockdown, current=None, **kwargs: (
+        None if lockdown is None or isinstance(lockdown, str) else real(lockdown, current, **kwargs)))
 
 
 def make_app(bundle_id: str) -> LayoutItem:
