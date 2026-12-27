@@ -30,8 +30,8 @@ def _a_stand_in_lockdown_is_an_older_phone(monkeypatch):
     from unjiggle import device
 
     real = device.installed_apps_for_write
-    monkeypatch.setattr(device, "installed_apps_for_write", lambda lockdown, current=None: (
-        None if lockdown is None or isinstance(lockdown, str) else real(lockdown, current)))
+    monkeypatch.setattr(device, "installed_apps_for_write", lambda lockdown, current=None, **kwargs: (
+        None if lockdown is None or isinstance(lockdown, str) else real(lockdown, current, **kwargs)))
 
 
 def make_app(bundle_id: str) -> LayoutItem:

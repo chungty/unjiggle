@@ -497,7 +497,9 @@ def icon_state_for_ios27(state, installed_ids) -> dict:
     return payload
 
 
-def installed_apps_for_write(lockdown, current: HomeScreenLayout | None = None) -> frozenset[str] | None:
+def installed_apps_for_write(
+    lockdown, current: HomeScreenLayout | None = None, *, restoring: bool = False,
+) -> frozenset[str] | None:
     """The installed apps that a write needs on iOS 27 and later, or None when the phone
     takes the state as it is (iOS 26 and older, where nothing is read).
 
@@ -507,12 +509,16 @@ def installed_apps_for_write(lockdown, current: HomeScreenLayout | None = None) 
     Call this before the last read of the layout. The lookup takes time, and a change
     that the owner makes in that time must not be overwritten.
 
-    Raises WriteNotStarted when the apps cannot be read, or when the answer is not
-    complete: ``current`` shows the plain icon of an app that the phone did not list, as
-    an app or as a placeholder. Such an answer can also omit App Library apps, and
-    SpringBoard would put those on the home screen. A pinned icon and a second icon of
-    an app do not count. An answer that omits only App Library apps cannot be seen here.
-    The read-back check after the write finds that case.
+    Raises WriteNotStarted when the apps cannot be read. For a new layout, it also raises
+    when the answer is not complete: ``current`` shows the plain icon of an app that the
+    phone did not list, as an app or as a placeholder. Such an answer can also omit App
+    Library apps, and SpringBoard would put those on the home screen. A pinned icon and
+    a second icon of an app do not count. An answer that omits only App Library apps
+    cannot be seen here. The read-back check after the write finds that case.
+
+    ``restoring`` is True for a write that puts a backup back. This check must not block
+    the way back, so the result then has each plain app that ``current`` shows, listed or
+    not. An app that the backup does not have goes to the App Library.
     """
     if _ios_major(lockdown) < DICT_ICON_STATE_SINCE_IOS:
         return None
@@ -541,15 +547,21 @@ def installed_apps_for_write(lockdown, current: HomeScreenLayout | None = None) 
             f"The installed apps could not be read: {error}. No changes were sent to the phone"
         ) from error
 
+    shown = {} if current is None else {
+        app.bundle_id: app.display_name or app.bundle_id for app in _shown_apps(current) if app.plain_entry
+    }
+    if restoring:
+        return installed | shown.keys()
     # An app of any type counts as listed, also one that never goes to the App Library.
-    missing = [] if current is None else sorted({
-        app.bundle_id for app in _shown_apps(current) if app.plain_entry and app.bundle_id not in listed
-    })
+    missing = sorted(shown.keys() - listed.keys())
     if missing:
+        names = ", ".join(f"{shown[b]} ({b})" if shown[b] != b else b for b in missing[:3])
         raise WriteNotStarted(
-            "The phone's list of installed apps is not complete. It does not have "
-            f"{', '.join(missing[:3])}{' and others' if len(missing) > 3 else ''}, which the home screen shows. "
-            "No changes were sent to the phone"
+            f"The home screen shows {names}{' and others' if len(missing) > 3 else ''}, but the phone's list of"
+            " installed apps does not have it. With an incomplete list, iOS can put App Library apps on the home"
+            " screen. No changes were sent to the phone. Try again. If you see this again for the same icon, a"
+            " company or school can manage it. Then remove that icon from the home screen before a new layout."
+            " You can still restore a backup"
         )
     return installed
 
@@ -566,13 +578,19 @@ def _shown_apps(layout: HomeScreenLayout) -> list[AppItem]:
 
 
 def apps_taken_off(before: HomeScreenLayout, after: HomeScreenLayout) -> list[dict]:
-    """The apps that ``before`` shows and ``after`` does not, as [{"bundle_id", "name"}]."""
+    """The icons that ``before`` shows and ``after`` does not, as [{"bundle_id", "name"}].
+
+    A pinned icon (is_pinned_entry), such as a web shortcut, also has
+    "in_app_library": False, because the App Library cannot hold it.
+    """
     shown = set(after.all_bundle_ids)
-    names = {
-        app.bundle_id: app.display_name or app.bundle_id.split(".")[-1]
-        for app in _shown_apps(before) if app.bundle_id not in shown
-    }
-    return [{"bundle_id": bundle_id, "name": name} for bundle_id, name in names.items()]
+    taken_off: dict[str, dict] = {}
+    for app in _shown_apps(before):
+        if app.bundle_id in shown or (app.bundle_id in taken_off and app.pinned):
+            continue
+        entry = {"bundle_id": app.bundle_id, "name": app.display_name or app.bundle_id.split(".")[-1]}
+        taken_off[app.bundle_id] = {**entry, "in_app_library": False} if app.pinned else entry
+    return list(taken_off.values())
 
 
 def state_for_write(state, installed: frozenset[str] | None):

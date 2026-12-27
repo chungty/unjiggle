@@ -205,12 +205,10 @@ def test_no_write_no_backup_and_no_journal_when_the_installed_apps_are_not_compl
     files, written = sorted(safety.BACKUP_DIR.iterdir()), len(phone.written)
     break_lookup(phone)
 
-    for code, failure in (
-        checked_apply(CREATE),
-        run("restore-checked", payload=applied["recovery"]),
-        run("apply", payload={"operations": [CREATE]}),
-        run("restore", str(backup)),
-    ):
+    refused = [checked_apply(CREATE), run("apply", payload={"operations": [CREATE]})]
+    if phone.lookup_fails:
+        refused += [run("restore-checked", payload=applied["recovery"]), run("restore", str(backup))]
+    for code, failure in refused:
         assert code == 1
         assert "No changes were sent to the phone" in failure["error"]
         assert "backup" not in failure and "journal" not in failure
@@ -218,11 +216,12 @@ def test_no_write_no_backup_and_no_journal_when_the_installed_apps_are_not_compl
     assert sorted(safety.BACKUP_DIR.iterdir()) == files
 
 
-@pytest.mark.parametrize("break_lookup", [_no_lookup, _lookup_without_a_home_screen_app])
-def test_the_text_commands_say_that_the_phone_did_not_change(phone, break_lookup):
+@pytest.mark.parametrize("break_lookup, command", [
+    (_no_lookup, "restore"), (_no_lookup, "safety-test"), (_lookup_without_a_home_screen_app, "safety-test")])
+def test_the_text_commands_say_that_the_phone_did_not_change(phone, break_lookup, command):
     backup = safety.verified_backup(phone, device.read_layout(phone))
     break_lookup(phone)
-    for args in (["restore", str(backup)], ["safety-test", "--write-roundtrip"]):
+    for args in ([command, str(backup) if command == "restore" else "--write-roundtrip"],):
         result = CliRunner().invoke(cli.main, args, input="y\n")
         assert result.exit_code == 1
         assert "No changes were sent to the phone" in result.output
@@ -251,16 +250,63 @@ def test_apply_fails_when_ios_adds_a_library_app(phone):
     assert [added["bundle_id"] for added in failure["ios_added"]] == [LIBRARY_USER]
     assert "App Library" in failure["error"] and failure["backup"] in failure["error"]
 
-    # The home screen now shows the app that the lookup omits, so the undo does not write.
-    code, stopped = run("restore", failure["backup"])
-    assert code == 1
-    assert LIBRARY_USER in stopped["error"] and "No changes were sent" in stopped["error"]
-    assert len(phone.written) == 1
-
-    phone.lookup_omits = set()
+    # The home screen now shows the app that the lookup still omits. Undo must work.
     code, restored = run("restore", failure["backup"])
     assert code == 0, restored
     assert [app["bundle_id"] for app in restored["taken_off_home_screen"]] == [LIBRARY_USER]
+    assert phone.state == ON_HOME_SCREEN
+
+
+def test_the_text_restore_goes_back_after_a_write_that_added_an_app(phone):
+    """The way back to the first layout after a test session: `unjiggle restore`, with a
+    lookup that never lists one app."""
+    first = safety.verified_backup(phone, device.read_layout(phone))
+    phone.lookup_omits = {LIBRARY_USER}
+    code, _ = run("apply", payload={"operations": [MOVE]})
+    assert code == 1 and LIBRARY_USER in phone.home_screen_ids()
+
+    result = CliRunner().invoke(cli.main, ["restore", str(first)])
+    assert result.exit_code == 0, result.output
+    assert "Restore verified" in result.output and "Hidden" in result.output
+    assert phone.state == ON_HOME_SCREEN
+
+
+MANAGED = "com.example.managed"
+
+
+@pytest.mark.parametrize("in_backup", [True, False])
+def test_a_managed_icon_stops_a_new_layout_and_never_a_restore(phone, in_backup):
+    """An icon that the phone never lists as an app."""
+    code, applied = checked_apply(CREATE)
+    assert code == 0, applied
+    before = safety.verified_backup(phone, device.read_layout(phone))
+    phone.state[-1].append(app(MANAGED))
+    with_icon = safety.verified_backup(phone, device.read_layout(phone))
+    written = len(phone.written)
+
+    for code, refused in (checked_apply(MOVE), run("apply", payload={"operations": [MOVE]})):
+        assert code == 1
+        for text in (f"Managed ({MANAGED})", "No changes were sent to the phone", "company or school",
+                     "You can still restore a backup"):
+            assert text in refused["error"]
+    assert len(phone.written) == written
+
+    phone.state[1].reverse()
+    backup = with_icon if in_backup else before
+    code, restored = run("restore", str(backup))
+    assert code == 0, restored
+    assert (MANAGED in phone.home_screen_ids()) is in_backup
+    assert [a["bundle_id"] for a in restored.get("taken_off_home_screen", [])] == ([] if in_backup else [MANAGED])
+    result = CliRunner().invoke(cli.main, ["restore", str(backup)])
+    assert result.exit_code == 0, result.output
+
+
+def test_a_checked_restore_goes_back_when_the_lookup_omits_a_shown_app(phone):
+    code, applied = checked_apply(MOVE)
+    assert code == 0, applied
+    _lookup_without_a_home_screen_app(phone)
+    code, restored = run("restore-checked", payload=applied["recovery"])
+    assert code == 0, restored
     assert phone.state == ON_HOME_SCREEN
 
 
@@ -337,6 +383,27 @@ def test_restore_names_the_apps_that_it_takes_off_the_home_screen(phone):
     code, restored = run("restore", str(backup))
     assert code == 0, restored
     assert "taken_off_home_screen" not in restored
+
+
+def test_restore_does_not_say_that_a_web_shortcut_is_in_the_app_library(phone):
+    backup = safety.verified_backup(phone, device.read_layout(phone))
+    shortcut = {"displayIdentifier": "0123ABCD", "displayName": "Recipes"}
+    phone.state[-1].append(shortcut)
+    code, restored = run("restore", str(backup))
+    assert code == 0, restored
+    [entry] = restored["taken_off_home_screen"]
+    assert entry["name"] == "Recipes" and entry["in_app_library"] is False
+
+    # A second icon of an app is not a shortcut: its app stays in the App Library.
+    phone.state[-1].append({**app(LIBRARY_USER), "displayIdentifier": "6D1B2C4E-0000-4000-8000-000000000000"})
+    code, restored = run("restore", str(backup))
+    assert code == 0, restored
+    assert restored["taken_off_home_screen"] == [{"bundle_id": LIBRARY_USER, "name": "Hidden"}]
+
+    phone.state[-1].append(shortcut)
+    result = CliRunner().invoke(cli.main, ["restore", str(backup)])
+    assert "The App Library cannot hold Recipes" in result.output, result.output
+    assert "still in the App Library" not in result.output
 
 
 def test_restore_of_an_old_folder_backup_is_verified(phone, tmp_path):

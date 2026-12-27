@@ -538,11 +538,19 @@ def describe_taken_off(taken_off: list[dict]) -> str:
     """A short message about the apps that a restore took off the home screen, because
     the backup does not have them (device.apps_taken_off)."""
     shown = ", ".join(app["name"] for app in taken_off)
-    return (
-        f"The backup does not have {'this app' if len(taken_off) == 1 else f'these {len(taken_off)} apps'},"
+    text = (
+        f"The backup does not have {'this icon' if len(taken_off) == 1 else f'these {len(taken_off)} icons'},"
         f" so the restore took {'it' if len(taken_off) == 1 else 'them'} off the home screen: {shown}."
-        " An app that is installed is still in the App Library."
     )
+    gone = [app["name"] for app in taken_off if app.get("in_app_library") is False]
+    if len(gone) < len(taken_off):
+        text += " An app that is installed is still in the App Library."
+    if gone:
+        text += (
+            f" The App Library cannot hold {', '.join(gone)}. To get"
+            f" {'it' if len(gone) == 1 else 'them'} back, add {'it' if len(gone) == 1 else 'them'} again on the phone."
+        )
+    return text
 
 
 def compact_to_single_page(

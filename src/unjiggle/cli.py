@@ -1816,14 +1816,14 @@ def _read_back_check(read_back, expected, before=None, *, apps_of_before: bool =
     return layout_engine.ios_added_apps(read_back, expected, before, apps_of_before=apps_of_before) or None
 
 
-def _json_installed_apps_for_write(lockdown, current):
+def _json_installed_apps_for_write(lockdown, current, *, restoring=False):
     """device.installed_apps_for_write() for a json command. Call it before the verified
     backup, which ends with the last read of the layout. When it fails, the command
     stops here: no backup, no recovery journal and no write."""
     from unjiggle.device import WriteNotStarted, installed_apps_for_write
 
     try:
-        return installed_apps_for_write(lockdown, current)
+        return installed_apps_for_write(lockdown, current, restoring=restoring)
     except WriteNotStarted as error:
         _json_err(f"Not written: {error}.")
 
@@ -2381,7 +2381,8 @@ def json_restore(backup_file: str):
     On iOS 27, an app that iOS added means that the write was not complete, so the check
     fails. The error names the apps in "ios_added". An app that is on the home screen
     and not in the backup goes to the App Library. The output names each one in
-    "taken_off_home_screen".
+    "taken_off_home_screen". A web shortcut there has "in_app_library": false, because it
+    is gone. An app that the phone does not list does not stop a restore.
 
     A backup file does not record the device, so this command cannot refuse a backup
     of a different iPhone.
@@ -2416,7 +2417,7 @@ def json_restore(backup_file: str):
         _json_err(f"Not restored: the backup {backup_file} has no apps on the home screen. No changes made.")
 
     current = read_layout(lockdown)
-    installed = _json_installed_apps_for_write(lockdown, current)
+    installed = _json_installed_apps_for_write(lockdown, current, restoring=True)
     undo_backup = _json_verified_backup(lockdown, current)
     undo = f"To undo, restore {undo_backup}."
 
@@ -3365,7 +3366,7 @@ def json_restore_checked():
         _json_err(f"Invalid JSON input: {exc}")
     lockdown, backup_path, raw_state, current = _checked_recovery_preflight(request, "Not restored")
 
-    installed = _json_installed_apps_for_write(lockdown, current)
+    installed = _json_installed_apps_for_write(lockdown, current, restoring=True)
     undo_backup = _json_verified_backup(lockdown, current)
     try:
         fresh = read_layout(lockdown)

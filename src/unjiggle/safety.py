@@ -282,7 +282,7 @@ def restore_from_backup(lockdown, backup_path: Path) -> bool:
     try:
         current = read_layout(lockdown)
         # Before the backup, because the backup ends with the last read of the layout.
-        installed = installed_apps_for_write(lockdown, current)
+        installed = installed_apps_for_write(lockdown, current, restoring=True)
         undo_path = verified_backup(lockdown, current)
     except WriteNotStarted as e:
         console.print(f"  Nothing was restored. {e}.", style="red", markup=False, highlight=False, soft_wrap=True)
