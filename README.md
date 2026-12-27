@@ -2,6 +2,13 @@
 
 See what is taking up space on your iPhone home screen before you move a single icon. Unjiggle is an open-source macOS CLI that reads your layout over USB, scores it, and shows you where the extra swipes come from. You decide whether to change anything.
 
+## Try the quiz or the Mac app
+
+- **Take the free Home Screen archetype quiz** at [unjiggle.com/quiz](https://unjiggle.com/quiz?source=github-readme). It runs in your browser and uses only your answers. It does not scan your phone.
+- **Get the Mac app** at [unjiggle.com](https://unjiggle.com/?source=github-readme). It uses this engine with a point-and-click window and needs an Apple Silicon Mac with macOS 14 or later. Plug in your iPhone by USB to scan your actual layout.
+
+The rest of this page covers the open-source CLI.
+
 **No phone handy?** Try the sample layout first. It needs no device, API key, or AI service.
 
 <a id="quick-start"></a>
