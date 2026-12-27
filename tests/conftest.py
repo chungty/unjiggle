@@ -15,8 +15,9 @@ from unjiggle.models import (
 @pytest.fixture(autouse=True)
 def _nothing_goes_to_the_home_folder(monkeypatch, tmp_path):
     """No test writes a backup or a report to ~/.unjiggle."""
-    from unjiggle import cli, safety
+    from unjiggle import cli, device, safety
 
+    monkeypatch.setattr(device, "PIN_FILE", tmp_path / ".unjiggle" / "pinned-device")
     monkeypatch.setattr(safety, "BACKUP_DIR", tmp_path / ".unjiggle" / "backups")
     monkeypatch.setattr(cli, "UNJIGGLE_DIR", tmp_path / ".unjiggle")
     monkeypatch.setattr(cli, "BACKUP_DIR", tmp_path / ".unjiggle" / "backups")

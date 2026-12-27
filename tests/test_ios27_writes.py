@@ -318,6 +318,40 @@ def test_restore_fails_when_ios_adds_a_library_app(phone):
     assert code == 1
     assert [added["bundle_id"] for added in failure["ios_added"]] == [LIBRARY_USER]
     assert failure["undo_backup"] in failure["error"]
+    assert "taken_off_home_screen" not in failure
+
+
+@pytest.mark.parametrize("ios_adds_an_app", [True, False])
+def test_a_failed_restore_names_the_apps_that_it_took_off(phone, monkeypatch, ios_adds_an_app):
+    """The phone has a new app that the backup does not have. The restore takes it off, and
+    fails: iOS adds another app, or loses an app of the backup."""
+    backup = safety.verified_backup(phone, device.read_layout(phone))
+    if ios_adds_an_app:
+        phone.lookup_omits = {LIBRARY_USER}
+    else:
+        write = device.write_layout
+
+        def write_and_lose_an_app(lockdown, state):
+            write(lockdown, state)
+            phone.state = [[i for i in page if i.get("bundleIdentifier") != "com.example.chess"] for page in phone.state]
+
+        monkeypatch.setattr(device, "write_layout", write_and_lose_an_app)
+
+    phone.install("com.example.fresh")
+    code, failure = run("restore", str(backup))
+    assert code == 1
+    names = [entry["name"] for entry in failure["taken_off_home_screen"]]
+    assert sorted(names) == (["Fresh"] if ios_adds_an_app else ["Chess", "Fresh"])
+    assert ("ios_added" in failure) is ios_adds_an_app
+    assert "took it off the home screen: Fresh." in failure["error"]
+    assert ("The backup has these icons, but they are gone from the home screen: Chess." in failure["error"]) is not ios_adds_an_app
+    assert failure["undo_backup"] in failure["error"]
+
+    phone.state = copy.deepcopy(ON_HOME_SCREEN)
+    phone.state[-1].append(app("com.example.fresh"))
+    result = CliRunner().invoke(cli.main, ["restore", str(backup)])
+    assert result.exit_code == 1
+    assert "took it off the home screen: Fresh." in result.output
 
 
 def test_the_text_apply_fails_when_ios_adds_a_library_app(phone, monkeypatch):

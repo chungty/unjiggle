@@ -164,13 +164,13 @@ def print_ios_added(added: list[dict], reference: str, out: Console | None = Non
     )
 
 
-def print_taken_off(taken_off: list[dict], out: Console | None = None) -> None:
+def print_taken_off(taken_off: list[dict], out: Console | None = None, in_backup=frozenset()) -> None:
     """Tell the owner about the apps that a restore took off the home screen, on one
     line (see print_ios_added for the markup)."""
     from unjiggle.layout_engine import describe_taken_off
 
     (out or console).print(
-        f"  {describe_taken_off(taken_off)}", markup=False, emoji=False, highlight=False, soft_wrap=True,
+        f"  {describe_taken_off(taken_off, in_backup)}", markup=False, emoji=False, highlight=False, soft_wrap=True,
     )
 
 
@@ -312,9 +312,9 @@ def restore_from_backup(lockdown, backup_path: Path) -> bool:
         restored_json = json.dumps(restored.raw, default=str, sort_keys=True)
         expected_json = json.dumps(read_back_on_ios27(state), default=str, sort_keys=True)
 
+    taken_off = apps_taken_off(current, restored) if installed is not None else []
     if restored_json == expected_json:
         console.print("  [green]Restore verified.[/green] The phone currently matches the backup.")
-        taken_off = apps_taken_off(current, restored) if installed is not None else []
         if taken_off:
             print_taken_off(taken_off)
         console.print("  This does not guarantee that the layout will stay the same after a reboot.")
@@ -327,6 +327,8 @@ def restore_from_backup(lockdown, backup_path: Path) -> bool:
     ios_added = ios_added_apps(restored, expected, current, apps_of_before=False)
     if ios_added:
         print_ios_added(ios_added, "backup")
+    if taken_off:
+        print_taken_off(taken_off, in_backup=set(expected.all_bundle_ids))
     console.print("  [red]Restore verification failed.[/red] The read-back state does not match the backup.")
     console.print("  Keep both backups. Do not retry or restore automatically; another write may change the layout again.")
     return False

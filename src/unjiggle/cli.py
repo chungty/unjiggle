@@ -336,6 +336,32 @@ def restore(backup_file: str | None):
         sys.exit(1)
 
 
+@main.command(name="pin-device")
+def pin_device_command():
+    """Use only the iPhone on the cable, until unpin-device.
+
+    Every later command, and every program that uses these commands, then refuses any other
+    iPhone. It also refuses the pinned iPhone over Wi-Fi. Reads only.
+    """
+    from unjiggle.device import pin_device
+
+    try:
+        device = pin_device()
+    except Exception as e:
+        console.print(f"  Not pinned: {e or type(e).__name__}.", style="red", markup=False, soft_wrap=True)
+        sys.exit(1)
+    console.print(f"  Pinned: {device.name} ({device.model}, iOS {device.ios_version})", markup=False, soft_wrap=True)
+    console.print("  Every command uses only this iPhone, over the cable. To end this, run unjiggle unpin-device.")
+
+
+@main.command(name="unpin-device")
+def unpin_device_command():
+    """Let commands use any iPhone again (see pin-device). Does not contact an iPhone."""
+    from unjiggle.device import unpin_device
+
+    console.print("  Unpinned." if unpin_device() else "  No iPhone was pinned.")
+
+
 @main.command(name="safety-test")
 @click.option("--write-roundtrip", is_flag=True, help="Also offer a write test that can change the layout. Requires confirmation.")
 def safety_test(write_roundtrip: bool):
@@ -1101,7 +1127,8 @@ def demo():
 # A new optional key does not change the version. For example, json apply and json
 # restore add "ios_added" only when iOS added apps to the home screen at the write. On
 # iOS 27, that is an error, and the error has "ios_added". On iOS 27, json restore adds
-# "taken_off_home_screen" only when the backup does not have an app of the home screen.
+# "taken_off_home_screen" only when an app left the home screen, also to the error of a
+# failed read-back check.
 JSON_CONTRACT = 2
 
 # The real stdout while a json command runs. None outside a json command.
@@ -1178,6 +1205,12 @@ def _json_err(message: str, **extra) -> None:
 
     A client that reads only stderr after a non-zero exit still gets the message.
     """
+    from unjiggle.device import PinnedDeviceError
+
+    # Each command reports a failed connect() as "No iPhone detected". With a pin, another
+    # iPhone can be there, so say why it is not used.
+    if isinstance(sys.exc_info()[1], PinnedDeviceError):
+        message = f"{message}. {sys.exc_info()[1]}"
     _write_json_document({"error": message, **extra})
     click.echo(message, err=True)
     sys.exit(1)
@@ -2381,7 +2414,7 @@ def json_restore(backup_file: str):
     On iOS 27, an app that iOS added means that the write was not complete, so the check
     fails. The error names the apps in "ios_added". An app that is on the home screen
     and not in the backup goes to the App Library. The output names each one in
-    "taken_off_home_screen". A web shortcut there has "in_app_library": false, because it
+    "taken_off_home_screen", and so does the error of a failed check. A web shortcut there has "in_app_library": false, because it
     is gone. An app that the phone does not list does not stop a restore.
 
     A backup file does not record the device, so this command cannot refuse a backup
@@ -2430,20 +2463,24 @@ def json_restore(backup_file: str):
     expected_json = _json.dumps(raw_state, default=str, sort_keys=True)
     restored_json = _json.dumps(verify.raw, default=str, sort_keys=True)
     ios_added = []
+    # A failure names the apps that left the home screen too.
+    taken_off = apps_taken_off(current, verify) if installed is not None else []
+    gone = f" {layout_engine.describe_taken_off(taken_off, set(expected.all_bundle_ids))}" if taken_off else ""
+    gone_key = {"taken_off_home_screen": taken_off} if taken_off else {}
     if expected_json != restored_json:
         # The apps of the layout before the restore are not used: see step 3 in the
         # docstring. That layout only tells when the write had no effect.
         ios_added = _read_back_check(verify, expected, before=current, apps_of_before=False)
         if ios_added is None:
             _json_err(
-                f"Restore verification failed: the layout on the iPhone does not match the backup. {undo}",
-                undo_backup=str(undo_backup),
+                f"Restore verification failed: the layout on the iPhone does not match the backup.{gone} {undo}",
+                undo_backup=str(undo_backup), **gone_key,
             )
         if ios_added and installed is not None:
             _json_err(
                 "Restore verification failed: iOS put apps from the App Library on the home screen."
-                f" {layout_engine.describe_ios_added(ios_added, 'backup')} {undo}",
-                undo_backup=str(undo_backup), ios_added=ios_added,
+                f" {layout_engine.describe_ios_added(ios_added, 'backup')}{gone} {undo}",
+                undo_backup=str(undo_backup), ios_added=ios_added, **gone_key,
             )
         if ios_added:
             _print_ios_added(ios_added, "backup", _err_console)
@@ -2465,10 +2502,9 @@ def json_restore(backup_file: str):
     }
     if ios_added:
         restored["ios_added"] = ios_added
-    taken_off = apps_taken_off(current, verify) if installed is not None else []
     if taken_off:
         print_taken_off(taken_off, _err_console)
-        restored["taken_off_home_screen"] = taken_off
+        restored.update(gone_key)
     _json_out(restored)
 
 

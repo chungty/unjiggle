@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import os
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -53,12 +54,50 @@ def _run(coro):
     return _get_loop().run_until_complete(coro)
 
 
+# The identifier of the one iPhone that connect() may use (see pin_device). Without this
+# file, connect() uses any iPhone.
+PIN_FILE = Path.home() / ".unjiggle" / "pinned-device"
+
+
+class PinnedDeviceError(RuntimeError):
+    """The pinned iPhone is not there, or its pin cannot be read. No other iPhone is used."""
+
+
+def _pinned_udid() -> str | None:
+    """The identifier in PIN_FILE, or None without a pin. A pin that cannot be read stops
+    the command, because it must never lead to another iPhone."""
+    try:
+        udid = PIN_FILE.read_text().strip()
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as error:
+        raise PinnedDeviceError("The pinned iPhone is unknown, because the pin file cannot be read") from error
+    if not udid:
+        raise PinnedDeviceError("The pinned iPhone is unknown, because the pin file is empty")
+    return udid
+
+
+def _same_udid(first: str, second: str) -> bool:
+    """Newer identifiers have a hyphen, which usbmux can leave out."""
+    return first.replace("-", "").lower() == second.replace("-", "").lower()
+
+
 def connect() -> tuple:
-    """Connect to the first USB-attached iPhone. Returns (lockdown_client, device_info)."""
+    """Connect to an iPhone. Returns (lockdown_client, device_info).
+
+    Without a pin, this is the first iPhone on USB, or one that the Mac sees over Wi-Fi
+    when no iPhone is on USB. With a pin (see pin_device), it is only the pinned iPhone,
+    and only over USB. Each service of the connection then uses the same iPhone and USB.
+    """
+    pinned = _pinned_udid()
+    return _connect() if pinned is None else _connect_over_usb(pinned)
+
+
+def _connect(**selection) -> tuple:
     from pymobiledevice3.lockdown import create_using_usbmux
 
     reset_connection()  # Fresh loop for each connect
-    lockdown = _run(create_using_usbmux())
+    lockdown = _run(create_using_usbmux(**selection))
     info = DeviceInfo(
         name=lockdown.all_values.get("DeviceName", "Unknown"),
         model=lockdown.all_values.get("ProductType", "Unknown"),
@@ -66,6 +105,63 @@ def connect() -> tuple:
         udid=str(lockdown.all_values.get("UniqueDeviceID", "Unknown")),
     )
     return lockdown, info
+
+
+def _connect_over_usb(udid: str) -> tuple:
+    from pymobiledevice3.exceptions import DeviceNotFoundError, NoDeviceConnectedError
+
+    try:
+        lockdown, info = _connect(serial=udid, connection_type="USB")
+    except (DeviceNotFoundError, NoDeviceConnectedError):
+        # The library's error holds the identifier, so it is not chained.
+        raise PinnedDeviceError(
+            "The pinned iPhone is not connected with a cable. No other iPhone was used"
+        ) from None
+    if not _same_udid(info.udid, udid):
+        raise PinnedDeviceError("The connected iPhone is not the pinned iPhone. Nothing was read or changed")
+    return lockdown, info
+
+
+def pin_device() -> DeviceInfo:
+    """Record the iPhone on USB as the only one that connect() may use, until unpin_device().
+
+    The pin is for a session that must not reach another iPhone, for example when the cable
+    comes out. It applies to every command and program that uses this package for this
+    user. The identifier stays in PIN_FILE, which only this user can read. Raises
+    PinnedDeviceError when another iPhone is already pinned, or when USB does not have
+    exactly one iPhone.
+    """
+    from pymobiledevice3.usbmux import list_devices
+
+    pinned = _pinned_udid()
+    if pinned is not None:
+        return _connect_over_usb(pinned)[1]
+    reset_connection()
+    serials = {device.serial for device in _run(list_devices()) if device.is_usb}
+    if len(serials) != 1:
+        raise PinnedDeviceError(
+            f"{len(serials) or 'No'} iPhones are connected with a cable. Connect only the one to pin"
+        )
+    _, info = _connect_over_usb(serials.pop())
+    PIN_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # A new file under another name, so that PIN_FILE never holds a part of the identifier.
+    draft = PIN_FILE.with_name(f"{PIN_FILE.name}.{os.getpid()}")
+    try:
+        with os.fdopen(os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as output:
+            output.write(info.udid)
+        os.replace(draft, PIN_FILE)
+    finally:
+        draft.unlink(missing_ok=True)
+    return info
+
+
+def unpin_device() -> bool:
+    """Remove the pin. False when there was none."""
+    try:
+        PIN_FILE.unlink()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def is_widget_entry(raw_item) -> bool:
