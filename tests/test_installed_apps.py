@@ -144,6 +144,7 @@ def test_json_inventory_is_read_only_and_preserves_unknown_icons(monkeypatch):
     payload = json.loads(result.stdout)
     assert payload["snapshot_id"]
     assert payload["unmatched_home_screen_ids"] == ["shortcut.id"]
+    assert payload["pinned_home_screen_ids"] == ["shortcut.id"]
     assert payload["placeholder_home_screen_ids"] == []
     assert [(app["bundle_id"], app["on_home_screen"]) for app in payload["apps"]] == [
         ("com.example.library", False), ("com.example.visible", True),

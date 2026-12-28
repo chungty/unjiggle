@@ -6,10 +6,11 @@ establish that a physical handset accepts the projected raw state.
 
 import copy
 from collections import Counter
+from dataclasses import replace
 
 from unjiggle.analyzer import FOLDER_PAGE_SLOTS, PAGE_SLOTS
 from unjiggle.device import is_folder_entry, layout_parse_integrity, parse_layout_state
-from unjiggle.layout_engine import _raw_page_slots, raw_state_matches
+from unjiggle.layout_engine import _raw_app_items, _raw_page_slots, raw_state_matches
 
 
 def project_library_insertion(layout, inventory, bundle_id: str, target_page: int):
@@ -150,7 +151,7 @@ def project_library_folder_insertion(layout, inventory, bundle_id: str, folder_n
 
 
 def project_mixed_operations(layout, inventory, operations):
-    """Check each ordered page/folder move or Library addition without device writes.
+    """Check ordered moves, Library removals and additions without device writes.
 
     Each move is checked against the preceding raw projection, rather than
     combining operations with a different cleanup boundary. The installed-app
@@ -163,10 +164,17 @@ def project_mixed_operations(layout, inventory, operations):
         raise ValueError("Provide one to fifty operations")
     if not layout_parse_integrity(layout)["structure_preserved"] or not raw_state_matches(layout):
         raise ValueError("The source icon state was not completely preserved")
+    if isinstance(layout.raw, dict) and "ignored" in layout.raw:
+        ignored = layout.raw["ignored"]
+        if (not isinstance(ignored, list) or any(not isinstance(b, str) or not b for b in ignored)
+                or len(ignored) != len(set(ignored))):
+            raise ValueError("The ignored list contains an unknown or repeated entry")
 
     current = layout
     steps = []
     added = set()
+    removed = set()
+    removed_with_metadata = set()
     for index, entry in enumerate(operations, 1):
         if not isinstance(entry, dict):
             raise ValueError(f"Operation {index} must be an object")
@@ -178,15 +186,29 @@ def project_mixed_operations(layout, inventory, operations):
             bundle_id = entry["bundle_id"]
             if not isinstance(bundle_id, str) or not bundle_id.strip() or bundle_id in added:
                 raise ValueError(f"Operation {index} repeats or lacks a Library bundle ID")
+            # Inventory is bound to the source scan. An app removed earlier in
+            # this plan was visible at scan time, but is now eligible to return.
+            step_inventory = inventory
+            if bundle_id in removed:
+                # Library insertion creates a bare bundle-ID entry. A raw icon
+                # with its own fields cannot make this round trip unchanged.
+                if bundle_id in removed_with_metadata:
+                    raise ValueError(f"Operation {index} cannot restore the original icon metadata")
+                step_inventory = replace(inventory, apps=tuple(
+                    replace(app, on_home_screen=False) if app.bundle_id == bundle_id else app
+                    for app in inventory.apps
+                ))
             if "target_page" in entry:
-                next_layout = project_library_insertion(current, inventory, bundle_id, entry["target_page"])
+                next_layout = project_library_insertion(current, step_inventory, bundle_id, entry["target_page"])
             else:
-                next_layout = project_library_folder_insertion(current, inventory, bundle_id, entry["target_folder"])
+                next_layout = project_library_folder_insertion(current, step_inventory, bundle_id, entry["target_folder"])
             added.add(bundle_id)
-        elif action in ("move_to_page", "move_to_folder"):
+            removed.discard(bundle_id)
+        elif action in ("move_to_page", "move_to_folder", "move_to_app_library"):
             destination = "target_page" if action == "move_to_page" else "folder_name"
-            if set(entry) != {"action", "bundle_ids", destination}:
-                raise ValueError(f"Operation {index} needs bundle IDs and one destination")
+            expected = {"action", "bundle_ids"} if action == "move_to_app_library" else {"action", "bundle_ids", destination}
+            if set(entry) != expected:
+                raise ValueError(f"Operation {index} has unexpected fields or lacks bundle IDs and a destination")
             ids = entry["bundle_ids"]
             if (not isinstance(ids, list) or not ids or any(
                 not isinstance(b, str) or not b.strip() for b in ids
@@ -194,7 +216,24 @@ def project_mixed_operations(layout, inventory, operations):
                 raise ValueError(f"Operation {index} needs distinct Home Screen bundle IDs")
             if any(current.all_bundle_ids.count(b) != 1 or b in current.fixed_ids() for b in ids):
                 raise ValueError(f"Operation {index} needs movable, unique Home Screen icons")
-            if action == "move_to_page":
+            if action == "move_to_app_library":
+                raw = current.raw
+                if (not isinstance(raw, dict) or not isinstance(raw.get("buttonBar"), list)
+                        or not isinstance(raw.get("iconLists"), list)
+                        or not isinstance(raw.get("ignored", []), list)):
+                    raise ValueError(f"Operation {index} needs a verified ignored-list icon state")
+                if any(not isinstance(value, str) or not value for value in raw.get("ignored", [])):
+                    raise ValueError(f"Operation {index} has an unknown ignored-list entry")
+                if any(b in raw.get("ignored", []) for b in ids):
+                    raise ValueError(f"Operation {index} cannot remove an icon already in the ignored list")
+                for bundle_id in ids:
+                    matches = [app for app in inventory.apps if app.bundle_id == bundle_id]
+                    if (len(matches) != 1 or matches[0].application_type != "User"
+                            or matches[0].on_home_screen != (bundle_id in layout.all_bundle_ids)):
+                        raise ValueError(f"Operation {index} needs one installed User app on the Home Screen")
+                items = _raw_app_items(raw)
+                removed_with_metadata.update(b for b in ids if items.get(b) != b)
+            elif action == "move_to_page":
                 page = entry[destination]
                 if isinstance(page, bool) or not isinstance(page, int) or not 0 <= page < len(current.pages):
                     raise ValueError(f"Operation {index} needs an existing page")
@@ -220,7 +259,13 @@ def project_mixed_operations(layout, inventory, operations):
             next_layout = parse_layout_state(raw)
             if not raw_state_matches(next_layout) or not layout_parse_integrity(next_layout)["structure_preserved"]:
                 raise ValueError(f"Operation {index} did not preserve its structure")
-            if any(next_layout.all_bundle_ids.count(b) != 1 for b in ids):
+            if action == "move_to_app_library":
+                if any(next_layout.all_bundle_ids.count(b) != 0 or next_layout.ignored.count(b) != 1
+                       for b in ids):
+                    raise ValueError(f"Operation {index} did not move each icon to the ignored list exactly once")
+                added.difference_update(ids)
+                removed.update(ids)
+            elif any(next_layout.all_bundle_ids.count(b) != 1 for b in ids):
                 raise ValueError(f"Operation {index} lost or duplicated a moved icon")
         else:
             raise ValueError(f"Operation {index} has an unsupported action")

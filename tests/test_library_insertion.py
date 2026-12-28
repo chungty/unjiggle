@@ -29,6 +29,108 @@ def sample():
     return layout, inventory
 
 
+def mixed_inventory(layout, *, visible_type="User", child_type="User"):
+    return device.reconcile_installed_apps({
+        APP: {"ApplicationType": "User"},
+        "org.example.visible": {"ApplicationType": visible_type},
+        "org.example.child": {"ApplicationType": child_type},
+    }, layout)
+
+
+def test_mixed_archive_and_reinsert_roundtrip_preserves_membership_and_metadata():
+    layout, _ = sample()
+    inventory = mixed_inventory(layout)
+    steps = project_mixed_operations(layout, inventory, [
+        {"action": "move_to_app_library", "bundle_ids": ["org.example.visible"]},
+        {"action": "insert_from_library", "bundle_id": "org.example.visible", "target_page": 0},
+    ])
+    assert steps[0].ignored == [APP, "org.example.visible"]
+    assert steps[0].all_bundle_ids.count("org.example.visible") == 0
+    assert steps[1].raw["ignored"] == [APP]
+    assert sorted(steps[1].all_bundle_ids) == sorted(layout.all_bundle_ids)
+    assert steps[1].raw["uniqueIdentifier"] == layout.raw["uniqueIdentifier"]
+    assert layout.raw["iconLists"][0][0] == "org.example.visible"
+
+
+@pytest.mark.parametrize("destination", [
+    {"target_page": 0}, {"target_folder": "Other"},
+])
+def test_mixed_reinsert_rejects_icon_metadata_loss(destination):
+    layout, _ = sample()
+    raw = copy.deepcopy(layout.raw)
+    original_icon = {"bundleIdentifier": "org.example.visible", "displayName": "Keep me"}
+    raw["iconLists"][0][0] = original_icon
+    layout = device.parse_layout_state(raw)
+    with pytest.raises(ValueError, match="original icon metadata"):
+        project_mixed_operations(layout, mixed_inventory(layout), [
+            {"action": "move_to_app_library", "bundle_ids": ["org.example.visible"]},
+            {"action": "insert_from_library", "bundle_id": "org.example.visible", **destination},
+        ])
+    assert layout.raw["iconLists"][0][0] == original_icon
+
+
+def test_mixed_archive_insert_and_archive_folder_icon():
+    layout, _ = sample()
+    inventory = mixed_inventory(layout)
+    steps = project_mixed_operations(layout, inventory, [
+        {"action": "insert_from_library", "bundle_id": APP, "target_page": 0},
+        {"action": "move_to_folder", "bundle_ids": [APP], "folder_name": "Other"},
+        {"action": "move_to_app_library", "bundle_ids": [APP]},
+        {"action": "insert_from_library", "bundle_id": APP, "target_folder": "Other"},
+    ])
+    assert steps[2].raw["ignored"] == [APP]
+    assert steps[2].all_bundle_ids.count(APP) == 0
+    assert steps[3].all_bundle_ids.count(APP) == 1
+    assert steps[3].ignored == []
+    assert all(device.layout_parse_integrity(step)["structure_preserved"] for step in steps)
+
+
+def test_mixed_archive_creates_missing_ignored_list():
+    layout, _ = sample()
+    raw = copy.deepcopy(layout.raw)
+    del raw["ignored"]
+    layout = device.parse_layout_state(raw)
+    steps = project_mixed_operations(layout, mixed_inventory(layout), [
+        {"action": "move_to_app_library", "bundle_ids": ["org.example.visible"]},
+    ])
+    assert steps[0].raw["ignored"] == ["org.example.visible"]
+
+
+@pytest.mark.parametrize("operations,reason", [
+    ([{"action": "move_to_app_library", "bundle_ids": ["org.example.visible"], "target_page": 0}], "unexpected fields"),
+    ([{"action": "move_to_app_library", "bundle_ids": ["org.example.visible", "org.example.visible"]}], "distinct"),
+    ([{"action": "move_to_app_library", "bundle_ids": [APP]}], "Home Screen"),
+    ([{"action": "move_to_app_library", "bundle_ids": ["org.example.dock"]}], "installed User"),
+    ([{"action": "move_to_app_library", "bundle_ids": ["org.example.visible"]},
+      {"action": "move_to_app_library", "bundle_ids": ["org.example.visible"]}], "Home Screen"),
+])
+def test_mixed_archive_rejects_invalid_operations(operations, reason):
+    layout, _ = sample()
+    with pytest.raises(ValueError, match=reason):
+        project_mixed_operations(layout, mixed_inventory(layout), operations)
+
+
+def test_mixed_archive_rejects_non_user_and_stale_inventory():
+    layout, _ = sample()
+    operation = [{"action": "move_to_app_library", "bundle_ids": ["org.example.visible"]}]
+    for inventory in (mixed_inventory(layout, visible_type="System"),
+                      device.reconcile_installed_apps({APP: {"ApplicationType": "User"}}, layout)):
+        with pytest.raises(ValueError, match="installed User"):
+            project_mixed_operations(layout, inventory, operation)
+
+
+@pytest.mark.parametrize("bad_ignored", [["org.example.visible"], [APP, APP], [42]])
+def test_mixed_archive_rejects_ambiguous_ignored_state(bad_ignored):
+    layout, _ = sample()
+    raw = copy.deepcopy(layout.raw)
+    raw["ignored"] = bad_ignored
+    layout = device.parse_layout_state(raw)
+    with pytest.raises(ValueError):
+        project_mixed_operations(layout, mixed_inventory(layout), [
+            {"action": "move_to_app_library", "bundle_ids": ["org.example.visible"]},
+        ])
+
+
 def test_mixed_projection_checks_ordered_move_insertion_and_folder_move():
     layout, inventory = sample()
     original = copy.deepcopy(layout.raw)
@@ -538,6 +640,33 @@ def test_mixed_apply_requires_own_gate_and_restores_exact_original(insertion_pho
     assert applied["recovery"]["applied_raw_sha256"] == request["proposed_raw_sha256"]
     assert len(ok(run("pending-checked"))["records"]) == 1
     assert insertion_phone.raw["iconLists"][0][-1] == APP
+    ok(run("restore-checked", stdin=json.dumps(applied["recovery"])))
+    assert insertion_phone.raw == original
+
+
+def test_mixed_archive_checked_write_and_exact_restore(insertion_phone, monkeypatch):
+    original = copy.deepcopy(insertion_phone.raw)
+    layout = device.parse_layout_state(original)
+    monkeypatch.setattr(device, "read_installed_apps", lambda _lockdown, _layout: mixed_inventory(layout))
+    operations = [
+        {"action": "move_to_app_library", "bundle_ids": ["org.example.visible"]},
+        {"action": "insert_from_library", "bundle_id": "org.example.visible", "target_page": 0},
+        {"action": "move_to_app_library", "bundle_ids": ["org.example.child"]},
+    ]
+    request = {"operations": operations, "snapshot_id": cli._layout_signature(layout),
+               "source_raw_sha256": cli._raw_state_fingerprint(layout)}
+    checked = ok(run("check-mixed-operations", stdin=json.dumps(request)))
+    assert checked["writable"] is False
+    assert len(checked["steps"]) == 3
+    write_request = {**request, "proposed_snapshot_id": checked["proposed_snapshot_id"],
+                     "proposed_raw_sha256": checked["proposed_raw_sha256"],
+                     "checked_step_raw_sha256": [step["raw_sha256"] for step in checked["steps"]],
+                     "experimental_mixed_write": True}
+    monkeypatch.setenv("UNJIGGLE_EXPERIMENTAL_MIXED_WRITE", "1")
+    applied = ok(run("apply-mixed-checked", stdin=json.dumps(write_request)))
+    assert len(insertion_phone.writes) == len(insertion_phone.backups()) == 1
+    assert json.loads(insertion_phone.backups()[0].read_text()) == original
+    assert insertion_phone.raw["ignored"] == [APP, "org.example.child"]
     ok(run("restore-checked", stdin=json.dumps(applied["recovery"])))
     assert insertion_phone.raw == original
 
